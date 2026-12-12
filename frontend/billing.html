@@ -248,7 +248,7 @@ let activeInput=null,activeRow=null,dropIdx=-1,custIdx=-1;
 let dupMatches=[];
 window.addEventListener("DOMContentLoaded",()=>{
   document.getElementById("todayLabel").innerText=new Date().toLocaleDateString("en-IN",{weekday:"short",year:"numeric",month:"short",day:"numeric"});
-  document.getElementById("customDate").value=new Date().toISOString().split("T")[0];
+  document.getElementById("customDate").value=localDate();
   fetch(API+"/active-year").then(r=>r.json()).then(fy=>{if(fy)document.getElementById("fyLabel").innerText="FY: "+fy.year_label;}).catch(()=>{});
   loadBillStats();
   fetch(API+"/products").then(r=>r.json()).then(d=>{allProducts=d;addRow();restoreBillType();}).catch(()=>addRow());
@@ -260,6 +260,8 @@ window.addEventListener("DOMContentLoaded",()=>{
     if(cd&&!cd.contains(e.target)&&e.target!==document.getElementById("custSearch"))cd.style.display="none";
   });
 });
+// Today in the shop's own time (toISOString would give the UTC date, i.e. yesterday before 5:30 AM)
+function localDate(){const d=new Date();return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");}
 function toggleDateInput(){const c=document.getElementById("dateOption").value==="custom";document.getElementById("customDateBox").style.display=c?"flex":"none";document.getElementById("todayBox").style.display=c?"none":"flex";}
 // ── BILL TYPE: Retail / Wholesale / Return ─────────────
 let billType="RETAIL";
@@ -317,9 +319,9 @@ function searchCustomers(){
   const matches=allRegular.filter(c=>c.name.toLowerCase().includes(q)||(c.phone||"").includes(q)).slice(0,10);
   if(!matches.length){drop.style.display="none";return;}
   drop.innerHTML=matches.map((c,i)=>`
-    <div class="cust-drop-item" id="cdi_${i}"
-      onmousedown="pickCustomer(${c.customer_id},'${esc(c.name)}','${c.phone||""}',${parseFloat(c.balance)||0})">
-      <b>${c.name}</b>${c.phone?" | "+c.phone:""}
+    <div class="cust-drop-item" id="cdi_${i}" data-id="${c.customer_id}" data-name="${escAttr(c.name)}" data-phone="${escAttr(c.phone||"")}" data-due="${parseFloat(c.balance)||0}"
+      onmousedown="pickCustomerFromEl(this)">
+      <b>${escAttr(c.name)}</b>${c.phone?" | "+escAttr(c.phone):""}
       ${parseFloat(c.balance)>0?`<span style="color:#dc3545;font-size:11px;"> Due:₹${parseFloat(c.balance).toFixed(2)}</span>`:""}
     </div>`).join("");
   drop.style.display="block";
@@ -333,6 +335,7 @@ function custDropKey(e){
   if(e.key==="Escape"){drop.style.display="none";custIdx=-1;}
 }
 function hlC(items){items.forEach((el,i)=>el.classList.toggle("dp-active",i===custIdx));if(items[custIdx])items[custIdx].scrollIntoView({block:"nearest"});}
+function pickCustomerFromEl(el){pickCustomer(el.dataset.id,el.dataset.name,el.dataset.phone,parseFloat(el.dataset.due)||0);}
 function pickCustomer(id,name,phone,due){
   document.getElementById("custId").value=id;document.getElementById("custSearch").value=name;
   document.getElementById("custSelected").innerText="✅ "+name+(phone?" | "+phone:"" )+(due>0?" | Due:₹"+due.toFixed(2):"");
@@ -353,7 +356,7 @@ function checkDup(){
     fetch(API+"/check-customer-name?name="+encodeURIComponent(name)).then(r=>r.json()).then(matches=>{
       if(!matches.length){document.getElementById("dupBox").style.display="none";return;}
       dupMatches=matches;
-      document.getElementById("dupList").innerHTML=matches.map(c=>`<div style="padding:3px 0;"><b>${c.name}</b>${c.phone?" | "+c.phone:""}${parseFloat(c.balance)>0?" | Due:₹"+parseFloat(c.balance).toFixed(2):""}</div>`).join("");
+      document.getElementById("dupList").innerHTML=matches.map(c=>`<div style="padding:3px 0;"><b>${escAttr(c.name)}</b>${c.phone?" | "+escAttr(c.phone):""}${parseFloat(c.balance)>0?" | Due:₹"+parseFloat(c.balance).toFixed(2):""}</div>`).join("");
       document.getElementById("dupBox").style.display="block";
     });
   },500);
@@ -456,17 +459,26 @@ function onBC(id){
 function calcRow(id){const q=parseFloat(document.getElementById("qty_"+id).value)||0;const r=parseFloat(document.getElementById("rate_"+id).value)||0;document.getElementById("amt_"+id).value=(q*r).toFixed(2);calcGT();}
 function delRow(id){const el=document.getElementById("billrow_"+id);if(el)el.remove();calcGT();}
 function calcGT(){let t=0;for(let i=1;i<=rowCount;i++){const el=document.getElementById("amt_"+i);if(el)t+=parseFloat(el.value)||0;}document.getElementById("grandTotal").innerText="Grand Total: ₹"+t.toFixed(2);}
-function getBillDate(){if(document.getElementById("dateOption").value==="custom"){const d=document.getElementById("customDate").value;if(!d){alert("Select a date");return null;}return d;}return new Date().toISOString().split("T")[0];}
+function getBillDate(){if(document.getElementById("dateOption").value==="custom"){const d=document.getElementById("customDate").value;if(!d){alert("Select a date");return null;}return d;}return localDate();}
+let submitting=false;
 async function submitBill(){
+  if(submitting)return;
   const payment_mode=document.getElementById("paymentType").value;
   const bill_date=getBillDate();if(!bill_date)return;
   const customer_id=document.getElementById("custId").value;
   const items=[];
   for(let i=1;i<=rowCount;i++){
-    const bEl=document.getElementById("batch_"+i);const qEl=document.getElementById("qty_"+i);const rEl=document.getElementById("rate_"+i);const aEl=document.getElementById("amt_"+i);const pEl=document.getElementById("ppid_"+i);
-    if(!document.getElementById("billrow_"+i)||!bEl||!bEl.value)continue;
-    const qty=parseInt(qEl.value)||1;const rate=parseFloat(rEl.value)||0;
-    if(qty<=0||rate<=0)continue;
+    if(!document.getElementById("billrow_"+i))continue;
+    const bEl=document.getElementById("batch_"+i);const qEl=document.getElementById("qty_"+i);const rEl=document.getElementById("rate_"+i);const aEl=document.getElementById("amt_"+i);const pEl=document.getElementById("ppid_"+i);const nEl=document.getElementById("pname_"+i);
+    const hasProduct=!!(pEl&&pEl.value),hasBatch=!!(bEl&&bEl.value);
+    if(!hasProduct&&!hasBatch){
+      if(nEl&&nEl.value.trim()){alert("Row "+i+": pick the product from the list (or clear the row with ✕)");return;}
+      continue;   // completely empty row
+    }
+    if(!hasBatch){alert("Row "+i+": select the price / stock batch");return;}
+    const qty=parseInt(qEl.value)||0;const rate=parseFloat(rEl.value)||0;
+    if(qty<=0){alert("Row "+i+": enter a quantity");return;}
+    if(rate<=0){alert("Row "+i+": enter a rate");return;}
     const rsEl=document.getElementById("restock_"+i);
     items.push({product_id:pEl.value,batch_id:bEl.value,quantity:qty,rate,total_amount:parseFloat(aEl.value)||rate*qty,restock:rsEl?rsEl.checked:true});
   }
@@ -496,6 +508,7 @@ async function submitBill(){
     body.walkin_name=wname;body.walkin_phone=document.getElementById("walkinPhone").value.trim();
     body.save_as_regular=document.getElementById("saveRegular").checked||(payment_mode==="CREDIT");
   }
+  submitting=true;const sBtn=document.getElementById("submitBtn");if(sBtn)sBtn.disabled=true;   // stops a double-click saving the bill twice
   fetch(API+(billType==="RETURN"?"/create-return":"/create-bill-multi"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})
   .then(r=>r.json()).then(d=>{
     if(d.error){alert("Error: "+d.error);return;}
@@ -503,7 +516,8 @@ async function submitBill(){
       fetch(API+"/mark-regular/"+d.customer_id,{method:"POST"}).catch(()=>{});
     }
     loadRegular();loadBillStats();showInvoice(d.bill_id);
-  }).catch(err=>alert("Error: "+err.message));
+  }).catch(err=>alert("Error: "+err.message))
+  .finally(()=>{submitting=false;if(sBtn)sBtn.disabled=false;});
 }
 function showInvoice(bill_id){
   fetch(API+"/bill/"+bill_id).then(r=>r.json()).then(b=>{
@@ -516,7 +530,7 @@ function showInvoice(bill_id){
     const bnEl=document.getElementById("createdBillNo");
     if(bnEl) bnEl.innerText=(isRet?"Return No: R-":"Q No: ")+b.bill_no;
     document.getElementById("invoiceCard").scrollIntoView({behavior:"smooth"});
-  });
+  }).catch(err=>alert("The bill was saved, but it could not be shown: "+err.message+"\nFind it in Find Bill."));
 }
 // ── Bill type wording (Retail / Wholesale / Return) ──
 function billTitle(b){return b.bill_type==="RETURN"?"SALES RETURN":(b.bill_type==="WHOLESALE"?"WHOLESALE BILL":"Q BILL");}
@@ -674,7 +688,7 @@ function printBill() {
     }
   }
 
-  const html = `<!DOCTYPE html><html><head><title>Q Bill</title>
+  const html = `<!DOCTYPE html><html><head><title>${billTitle(b)}</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Cinzel+Decorative:wght@700;900&family=Montserrat:wght@500;700&family=Playfair+Display:wght@700;900&display=swap" rel="stylesheet">
@@ -780,13 +794,13 @@ async function sharePDF(){
     const pdf=new jsPDF({orientation:"portrait",unit:"mm",format:"a5"});
     const pw=pdf.internal.pageSize.getWidth()-10;
     pdf.addImage(canvas.toDataURL("image/png"),"PNG",5,5,pw,(canvas.height*pw)/canvas.width);
-    const fname="Q-Bill-"+(currentBill?(currentBill.bill_no||currentBill.bill_id):"bill")+".pdf";
+    const fname=(currentBill&&currentBill.bill_type==="RETURN"?"Return-R-":"Q-Bill-")+(currentBill?(currentBill.bill_no||currentBill.bill_id):"bill")+".pdf";
     
     if(navigator.share){
       const blob=pdf.output("blob");
       const file=new File([blob],fname,{type:"application/pdf"});
       try{
-        await navigator.share({files:[file],title:"Q Bill",text:"Q Bill from "+SHOP});
+        await navigator.share({files:[file],title:fname,text:fname+" from "+SHOP});
         btn.innerText=orig;
         btn.disabled=false;
         return;
