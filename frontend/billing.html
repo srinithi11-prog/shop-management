@@ -418,7 +418,7 @@ function loadBatches(selId,pid,curBatch){
   fetch(url).then(r=>r.json()).then(batches=>{
     if(!batches.length){sel.innerHTML=`<option value="">${isReturn?"No stock batch for this product":"No stock"}</option>`;return;}
     sel.innerHTML=isReturn?"":`<option value="">— Select price —</option>`;
-    batches.forEach((b,ix)=>{sel.innerHTML+=`<option value="${b.batch_id}" data-mrp="${b.mrp}" ${(b.batch_id==curBatch||(isReturn&&ix===0))?"selected":""}>₹${parseFloat(b.mrp).toFixed(2)} | Stk:${b.remaining_quantity}</option>`;});
+    batches.forEach((b,ix)=>{sel.innerHTML+=`<option value="${b.batch_id}" data-mrp="${b.mrp}" data-stock="${b.remaining_quantity}" ${(b.batch_id==curBatch||(isReturn&&ix===0))?"selected":""}>₹${parseFloat(b.mrp).toFixed(2)} | Stk:${b.remaining_quantity}</option>`;});
     if(isReturn){ onBC(parseInt(selId.split("_")[1])); }
   });
 }
@@ -471,6 +471,20 @@ async function submitBill(){
     items.push({product_id:pEl.value,batch_id:bEl.value,quantity:qty,rate,total_amount:parseFloat(aEl.value)||rate*qty,restock:rsEl?rsEl.checked:true});
   }
   if(!items.length){alert("Add at least one item with product and price selected");return;}
+  if(billType!=="RETURN"){
+    // Warn when a bill asks for more than the batch has (rows of the same batch are added together)
+    const need={},stock={},label={};
+    for(let i=1;i<=rowCount;i++){
+      const bEl=document.getElementById("batch_"+i);
+      if(!document.getElementById("billrow_"+i)||!bEl||!bEl.value)continue;
+      const qEl=document.getElementById("qty_"+i);const opt=bEl.options[bEl.selectedIndex];
+      if(!opt||opt.dataset.stock===undefined)continue;
+      const k=bEl.value;need[k]=(need[k]||0)+(parseInt(qEl.value)||0);stock[k]=parseInt(opt.dataset.stock)||0;
+      const nm=document.getElementById("pname_"+i);label[k]=(nm&&nm.value)||"Item "+i;
+    }
+    const short=Object.keys(need).filter(k=>need[k]>stock[k]).map(k=>"• "+label[k]+": billing "+need[k]+", only "+stock[k]+" in stock");
+    if(short.length&&!confirm("Not enough stock:\n"+short.join("\n")+"\n\nSave the bill anyway?"))return;
+  }
   const body={items,payment_mode,customer_id:customer_id||null,bill_date};
   if(billType==="RETURN"){
     body.refund_mode=payment_mode;

@@ -338,7 +338,8 @@ function deleteCustomer(){
   if(!selectedCustomer)return;
   if(!confirm("Delete "+selectedCustomer.name+"?\nBills will still be retrievable."))return;
   fetch(API+"/customer/"+selectedCustomer.customer_id,{method:"DELETE"})
-  .then(()=>{
+  .then(async res=>{
+    if(!res.ok){let m="Delete failed";try{m=(await res.json()).error||m;}catch(e){}alert(m);return;}
     selectedCustomer=null;document.getElementById("regDetail").classList.remove("show");loadRegularPage(regPage);
   }).catch(err=>alert("Delete failed: "+err.message));
 }
