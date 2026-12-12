@@ -202,17 +202,19 @@ function loadSalesByDate(){
     const purchases = d.purchases||[];
     const purTotal  = parseFloat(d.purchase_total||0);
     const remAmt = parseFloat(d.total||0) - purTotal;
-    const purCard = `<div class="scard orange" style="flex:none;padding:8px 16px;"><h4>Purchases</h4><h2>₹${purTotal.toFixed(2)}</h2></div>
+    const purCardAll = `<div class="scard orange" style="flex:none;padding:8px 16px;"><h4>Purchases</h4><h2>₹${purTotal.toFixed(2)}</h2></div>
       <div class="scard" style="flex:none;padding:8px 16px;background:#f0f4f8;"><h4>Remaining (Sales − Purchases)</h4><h2 style="color:${remAmt>=0?"#28a745":"#dc3545"};">₹${remAmt.toFixed(2)}</h2></div>`;
-    const purTable = purchases.length ? `
+    const purCard = profitUnlocked ? purCardAll : "";
+    const purTableAll = purchases.length ? `
       <h4 style="margin:14px 0 6px;color:#fd7e14;">📥 Purchases on this date</h4>
       <div style="overflow-x:auto;"><table>
         <thead><tr><th>PB No</th><th>Supplier</th><th>Payment</th><th>Amount ₹</th></tr></thead>
         <tbody>${purchases.map(p=>`<tr><td style="font-weight:bold;">PB-${p.pb_id}</td><td style="text-align:left;">${p.supplier_name}</td><td>${p.payment_mode||"-"}</td><td style="font-weight:bold;">₹${parseFloat(p.total_amount||0).toFixed(2)}</td></tr>`).join("")}</tbody>
         <tfoot><tr style="background:#f0f4f8;font-weight:bold;"><td colspan="3">Total Purchases</td><td>₹${purTotal.toFixed(2)}</td></tr></tfoot>
       </table></div>` : "";
+    const purTable = profitUnlocked ? purTableAll : "";
     if(!d.bills||!d.bills.length){
-      div.innerHTML = purchases.length
+      div.innerHTML = (purchases.length && profitUnlocked)
         ? `<p style='color:#888;margin-top:8px;'>No sales on this date</p><div style="display:flex;gap:10px;margin:10px 0;">${purCard}</div>${purTable}`
         : "<p style='color:#888;margin-top:8px;'>No sales or purchases on this date</p>";
       return;
@@ -263,10 +265,11 @@ function loadSalesByDate(){
     div.innerHTML=`
       <div style="display:flex;gap:10px;flex-wrap:wrap;margin:10px 0;">
         <div class="scard blue" style="flex:none;padding:8px 16px;">
-          <h4>Total Sales${retAmt>0?" (after returns)":""}</h4><h2>₹${totalSales.toFixed(2)}</h2>
+          <h4>Total Sales${(profitUnlocked&&retAmt>0)?" (after returns)":""}</h4><h2>₹${totalSales.toFixed(2)}</h2>
         </div>
-        ${retAmt>0?`<div class="scard" style="flex:none;padding:8px 16px;background:#f0f4f8;font-size:12px;">
+        ${(profitUnlocked&&retAmt>0)?`<div class="scard" style="flex:none;padding:8px 16px;background:#f0f4f8;font-size:12px;">
           <h4>Bills ₹${grossAmt.toFixed(2)}</h4><h4 style="color:#dc3545;">− Returns ₹${retAmt.toFixed(2)}</h4></div>`:""}
+        ${profitUnlocked?`
         <div class="scard" style="flex:none;padding:8px 16px;background:#f0f4f8;">
           <h4>Bills Count</h4><h2>${d.bill_count!=null?d.bill_count:d.bills.length}</h2>${d.return_count?`<h4>+ ${d.return_count} return${d.return_count>1?"s":""}</h4>`:""}
         </div>
@@ -279,6 +282,7 @@ function loadSalesByDate(){
         <div class="scard" style="flex:none;padding:8px 16px;background:#fff3cd;">
           <h4>Credit (not received yet)</h4><h2>₹${parseFloat(d.credit_total||0).toFixed(2)}</h2>
         </div>
+        `:""}
         ${purCard}
         ${profitCards}
       </div>
@@ -330,11 +334,11 @@ function renderMonthly(){
 
   // Summary cards — sales always, profit hidden
   document.getElementById("monthlySummaryCards").innerHTML=`
-    <div class="scard blue"><h4>Total Sales${totalRet>0?" (after returns)":""}</h4><h2>₹${totalSales.toFixed(2)}</h2></div>
+    <div class="scard blue"><h4>Total Sales${(profitUnlocked&&totalRet>0)?" (after returns)":""}</h4><h2>₹${totalSales.toFixed(2)}</h2></div>
+    ${profitUnlocked?`
     ${totalRet>0?`<div class="scard red"><h4>Returns (already deducted)</h4><h2>₹${totalRet.toFixed(2)}</h2></div>`:""}
     <div class="scard orange"><h4>Total Purchases</h4><h2>₹${totalPur.toFixed(2)}</h2></div>
     <div class="scard"><h4>Remaining (Sales − Purchases)</h4><h2 style="color:${(totalSales-totalPur)>=0?"#28a745":"#dc3545"};">₹${(totalSales-totalPur).toFixed(2)}</h2></div>
-    ${profitUnlocked?`
     <div class="scard orange"><h4>Gross Profit</h4><h2>₹${totalGross.toFixed(2)}</h2></div>
     <div class="scard red"><h4>Total Expenses</h4><h2>₹${totalExp.toFixed(2)}</h2></div>
     <div class="scard green"><h4>Net Profit</h4><h2>₹${totalNet.toFixed(2)}</h2></div>
@@ -344,9 +348,9 @@ function renderMonthly(){
   // Chart
   const labels = data.map(d=>d.month_name);
   const salesVals = data.map(d=>d.sales);
-  const datasets = [{label:"Sales ₹",data:salesVals,backgroundColor:"rgba(0,123,255,0.6)"},
-    {label:"Purchases ₹",data:data.map(d=>d.purchases||0),backgroundColor:"rgba(111,66,193,0.6)"}];
+  const datasets = [{label:"Sales ₹",data:salesVals,backgroundColor:"rgba(0,123,255,0.6)"}];
   if(profitUnlocked){
+    datasets.push({label:"Purchases ₹",data:data.map(d=>d.purchases||0),backgroundColor:"rgba(111,66,193,0.6)"});
     datasets.push({label:"Gross Profit ₹",data:data.map(d=>d.gross_profit||0),backgroundColor:"rgba(253,126,20,0.6)"});
     datasets.push({label:"Net Profit ₹",data:data.map(d=>d.net_profit||0),backgroundColor:"rgba(40,167,69,0.6)"});
   }
