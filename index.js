@@ -1255,6 +1255,87 @@ app.put("/update-bill/:id", (req, res) => {
 
 
 // ================= PROFIT BY BRAND =================
+// ── BRAND STATEMENT: full detail behind one brand's sales / profit / loss ──
+app.get("/brand-statement", async (req, res) => {
+  try {
+    const pdb = db.promise();
+    const { brand, from_date, to_date } = req.query;
+    if (!brand) return res.status(400).json({ error: "brand required" });
+    let dw = "", dp = [];
+    if (from_date) { dw += " AND DATE(b.bill_date) >= ?"; dp.push(from_date); }
+    if (to_date)   { dw += " AND DATE(b.bill_date) <= ?"; dp.push(to_date); }
+
+    // every sold / returned line of this brand (cancelled bills excluded)
+    const [lines] = await pdb.query(`
+      SELECT b.bill_id, b.bill_type, DATE_FORMAT(b.bill_date,'%Y-%m-%d') AS bill_date,
+             COALESCE(c.name,'Walk-in') AS customer_name, b.payment_mode,
+             p.product_id, p.name AS product_name, bi.quantity, bi.selling_price,
+             bi.total_amount, bi.profit, bi.restocked
+      FROM bill_items bi
+      JOIN bills b ON bi.bill_id = b.bill_id
+      JOIN products p ON bi.product_id = p.product_id
+      LEFT JOIN customers c ON b.customer_id = c.customer_id
+      WHERE b.cancelled = 0 AND p.brand = ? ${dw}
+      ORDER BY b.bill_date, b.bill_id, bi.item_id`, [brand, ...dp]);
+
+    const f = (v) => parseFloat(v) || 0;
+    const out = lines.map(l => {
+      const amount = f(l.total_amount), profit = f(l.profit);
+      return { bill_id: l.bill_id, bill_type: l.bill_type, bill_date: l.bill_date, customer_name: l.customer_name,
+               payment_mode: l.payment_mode, product_id: l.product_id, product_name: l.product_name,
+               quantity: f(l.quantity), rate: f(l.selling_price), amount, cost: amount - profit, profit,
+               restocked: l.restocked };
+    });
+
+    // summary
+    const sum = { sales: 0, gross_sales: 0, returns: 0, cost: 0, profit: 0, qty: 0, loss_lines: 0, loss_amount: 0, return_loss: 0 };
+    const bills = new Set(), prod = {}, month = {};
+    for (const l of out) {
+      const isRet = l.bill_type === "RETURN";
+      sum.sales += l.amount; sum.cost += l.cost; sum.profit += l.profit; sum.qty += l.quantity;
+      if (isRet) { sum.returns += -l.amount; if (l.profit < 0) sum.return_loss += -l.profit; }
+      else { sum.gross_sales += l.amount; bills.add(l.bill_id); if (l.profit < 0) { sum.loss_lines++; sum.loss_amount += -l.profit; } }
+      const p = prod[l.product_id] || (prod[l.product_id] = { product_id: l.product_id, product_name: l.product_name, qty: 0, sales: 0, cost: 0, profit: 0, returns: 0 });
+      p.qty += l.quantity; p.sales += l.amount; p.cost += l.cost; p.profit += l.profit; if (isRet) p.returns += -l.amount;
+      const mk = l.bill_date.slice(0, 7);
+      const m = month[mk] || (month[mk] = { month: mk, sales: 0, profit: 0, returns: 0 });
+      m.sales += l.amount; m.profit += l.profit; if (isRet) m.returns += -l.amount;
+    }
+    sum.bill_count = bills.size;
+    sum.margin = sum.sales > 0 ? (sum.profit / sum.sales) * 100 : 0;
+
+    // what was bought of this brand in the same period, and what is still in stock
+    let pw = "", pp = [];
+    if (from_date) { pw += " AND pb.bill_date >= ?"; pp.push(from_date); }
+    if (to_date)   { pw += " AND pb.bill_date <= ?"; pp.push(to_date); }
+    const [purchases] = await pdb.query(`
+      SELECT pb.pb_id, DATE_FORMAT(pb.bill_date,'%Y-%m-%d') AS bill_date, COALESCE(s.name,'-') AS supplier_name,
+             p.name AS product_name, pbi.quantity, pbi.purchase_price, pbi.quantity*pbi.purchase_price AS amount
+      FROM purchase_bill_items pbi
+      JOIN purchase_bills pb ON pbi.pb_id = pb.pb_id
+      JOIN products p ON pbi.product_id = p.product_id
+      LEFT JOIN suppliers s ON pb.supplier_id = s.supplier_id
+      WHERE p.brand = ? ${pw}
+      ORDER BY pb.bill_date, pb.pb_id`, [brand, ...pp]);
+    const [stock] = await pdb.query(`
+      SELECT p.product_id, p.name AS product_name, SUM(pb.remaining_quantity) AS units,
+             SUM(pb.remaining_quantity * pb.purchase_price) AS worth
+      FROM product_batches pb JOIN products p ON pb.product_id = p.product_id
+      WHERE p.brand = ? GROUP BY p.product_id, p.name HAVING units > 0 ORDER BY worth DESC`, [brand]);
+
+    res.json({
+      brand, from_date: from_date || null, to_date: to_date || null, summary: sum,
+      products: Object.values(prod).sort((a, b) => b.profit - a.profit),
+      months: Object.values(month).sort((a, b) => a.month.localeCompare(b.month)),
+      lines: out,
+      purchases: purchases.map(x => ({ ...x, quantity: f(x.quantity), purchase_price: f(x.purchase_price), amount: f(x.amount) })),
+      purchase_total: purchases.reduce((t, x) => t + f(x.amount), 0),
+      stock: stock.map(x => ({ product_name: x.product_name, units: f(x.units), worth: f(x.worth) })),
+      stock_worth: stock.reduce((t, x) => t + f(x.worth), 0)
+    });
+  } catch (e) { console.error("brand-statement:", e.message); res.status(500).json({ error: e.message }); }
+});
+
 app.get("/profit-by-brand", (req, res) => {
   const { from_date, to_date } = req.query;
   let where = "b.cancelled = 0 AND p.brand IS NOT NULL AND p.brand != '' AND bi.product_id IS NOT NULL";

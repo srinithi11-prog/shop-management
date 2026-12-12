@@ -125,11 +125,13 @@
           <th>Bills</th>
           <th>Stock Units</th>
           <th>Stock Worth ₹<br><span style="font-size:10px;font-weight:normal;">(at purchase price)</span></th>
+          <th>Statement</th>
         </tr></thead>
         <tbody id="brandProfitBody"></tbody>
         <tfoot id="brandProfitFoot"></tfoot>
       </table>
     </div>
+    <div id="brandStatement" style="display:none;margin-top:18px;border-top:2px solid #007bff;padding-top:14px;"></div>
   </div>
 
   <!-- Placeholder shown to employees -->
@@ -420,7 +422,7 @@ function loadBrandProfit(){
     const tbody = document.getElementById("brandProfitBody");
     const tfoot = document.getElementById("brandProfitFoot");
     if(!data.length){
-      tbody.innerHTML=`<tr><td colspan="7" style="color:#888;">No brand data for this period</td></tr>`;
+      tbody.innerHTML=`<tr><td colspan="8" style="color:#888;">No brand data for this period</td></tr>`;
       tfoot.innerHTML=""; return;
     }
     const totSales = data.reduce((s,b)=>s+parseFloat(b.total_sales||0),0);
@@ -437,6 +439,7 @@ function loadBrandProfit(){
         <td>${b.bill_count||0}</td>
         <td>${b.total_stock||0}</td>
         <td style="font-weight:bold;color:#6f42c1;">₹${parseFloat(b.stock_worth||0).toFixed(2)}</td>
+        <td><button data-brand="${String(b.brand).replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;")}" onclick="openBrandStatement(this.dataset.brand)" style="padding:4px 10px;font-size:12px;">📄 Statement</button></td>
       </tr>`;
     }).join("");
     tfoot.innerHTML=`<tr style="background:#f0f4f8;font-weight:bold;">
@@ -444,7 +447,7 @@ function loadBrandProfit(){
       <td>₹${totSales.toFixed(2)}</td>
       <td style="color:${totProfit>=0?"#28a745":"#dc3545"};">₹${totProfit.toFixed(2)}</td>
       <td>—</td><td>—</td>
-      <td style="color:#6f42c1;">₹${totStockWorth.toFixed(2)}</td>
+      <td style="color:#6f42c1;">₹${totStockWorth.toFixed(2)}</td><td>—</td>
     </tr>`;
   });
 }
@@ -508,7 +511,7 @@ function setActiveFY(id){
 function askProfitPassword(){
   const pwd=prompt("Enter profit password:");
   if(pwd===null)return;
-  if(pwd==="3363"){revealProfit();}
+  if(pwd==="1234"){revealProfit();}
   else{alert("❌ Incorrect password");}
 }
 
@@ -530,6 +533,71 @@ function revealProfit(){
 
   // Always re-run sales by date to show profit columns
   loadSalesByDate();
+}
+
+
+// ── BRAND STATEMENT ────────────────────────────────────
+function esc(t){return String(t==null?"":t).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
+const money=v=>"₹"+(parseFloat(v)||0).toFixed(2);
+const clr=v=>(parseFloat(v)||0)>=0?"#28a745":"#dc3545";
+function openBrandStatement(brand){
+  const from=document.getElementById("brandFrom").value, to=document.getElementById("brandTo").value;
+  const box=document.getElementById("brandStatement");
+  box.style.display="block"; box.innerHTML="Loading statement…";
+  let url=API+"/brand-statement?brand="+encodeURIComponent(brand);
+  if(from) url+="&from_date="+from; if(to) url+="&to_date="+to;
+  fetch(url).then(r=>r.json()).then(d=>{
+    if(d.error){box.innerHTML="<p style='color:#dc3545'>"+esc(d.error)+"</p>";return;}
+    const S=d.summary, period=(from||to)?((from||"start")+" → "+(to||"today")):"All time";
+    const card=(t,v,c)=>`<div class="scard ${c||""}" style="flex:none;padding:8px 16px;"><h4>${t}</h4><h2>${v}</h2></div>`;
+    // plain-language explanation of why sales / loss are what they are
+    const why=[];
+    why.push(`Sold <b>${S.bill_count}</b> bill(s) worth <b>${money(S.gross_sales)}</b>${S.returns>0?`, minus returns of <b>${money(S.returns)}</b>, so net sales are <b>${money(S.sales)}</b>`:""}.`);
+    why.push(`Goods sold cost <b>${money(S.cost)}</b> to buy, so profit is <b>${money(S.profit)}</b> (${S.margin.toFixed(1)}% margin).`);
+    if(S.loss_lines>0) why.push(`<span style="color:#dc3545;"><b>${S.loss_lines}</b> sale line(s) were sold <b>below purchase price</b>, losing <b>${money(S.loss_amount)}</b> (marked red below).</span>`);
+    if(S.return_loss>0) why.push(`<span style="color:#dc3545;">Returns that were not put back in stock cost <b>${money(S.return_loss)}</b>.</span>`);
+    const worst=d.products.filter(x=>x.profit<0);
+    if(worst.length) why.push(`Products making a loss: <b>${worst.map(x=>esc(x.product_name)).join(", ")}</b>.`);
+    const tbl=(head,rows,foot)=>`<div style="overflow-x:auto;"><table><thead><tr>${head.map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${rows||`<tr><td colspan="${head.length}" style="color:#888;">Nothing in this period</td></tr>`}</tbody>${foot?`<tfoot><tr style="background:#f0f4f8;font-weight:bold;">${foot}</tr></tfoot>`:""}</table></div>`;
+    const h=t=>`<h4 style="margin:16px 0 6px;color:#007bff;">${t}</h4>`;
+    box.innerHTML=`
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <h3>📄 ${esc(d.brand)} — Statement <span style="font-size:12px;color:#888;font-weight:normal;">(${esc(period)})</span></h3>
+        <div><button onclick="printBrandStatement()" style="padding:5px 12px;font-size:12px;">🖨 Print</button>
+        <button onclick="document.getElementById('brandStatement').style.display='none'" style="padding:5px 12px;font-size:12px;background:#888;">✖ Close</button></div>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin:10px 0;">
+        ${card("Net Sales",money(S.sales),"blue")}
+        ${card("Cost of goods sold",money(S.cost),"orange")}
+        ${card("Profit / Loss",`<span style="color:${clr(S.profit)}">${money(S.profit)}</span>`)}
+        ${card("Margin",S.margin.toFixed(1)+"%","purple")}
+        ${card("Qty sold (net)",S.qty)}
+        ${S.returns>0?card("Returns",money(S.returns),"red"):""}
+        ${card("Bought in period",money(d.purchase_total))}
+        ${card("Stock now",money(d.stock_worth),"purple")}
+      </div>
+      <div style="background:#f8f9fa;border-radius:8px;padding:10px 14px;line-height:1.7;font-size:14px;">${why.map(x=>"• "+x).join("<br>")}</div>
+      ${h("By product")}
+      ${tbl(["Product","Qty","Sales ₹","Cost ₹","Profit ₹","Margin"],d.products.map(x=>`<tr><td style="text-align:left;">${esc(x.product_name)}</td><td>${x.qty}</td><td>${money(x.sales)}</td><td>${money(x.cost)}</td><td style="font-weight:bold;color:${clr(x.profit)};">${money(x.profit)}</td><td>${x.sales>0?(x.profit/x.sales*100).toFixed(1)+"%":"-"}</td></tr>`).join(""),
+        `<td style="text-align:left;">TOTAL</td><td>${S.qty}</td><td>${money(S.sales)}</td><td>${money(S.cost)}</td><td style="color:${clr(S.profit)};">${money(S.profit)}</td><td>${S.margin.toFixed(1)}%</td>`)}
+      ${d.months.length>1?h("By month")+tbl(["Month","Sales ₹","Returns ₹","Profit ₹"],d.months.map(m=>`<tr><td>${m.month}</td><td>${money(m.sales)}</td><td>${money(m.returns)}</td><td style="font-weight:bold;color:${clr(m.profit)};">${money(m.profit)}</td></tr>`).join("")):""}
+      ${h("Every sale / return line")}
+      ${tbl(["Date","Bill","Customer","Product","Qty","Rate ₹","Amount ₹","Cost ₹","Profit ₹"],d.lines.map(l=>{const ret=l.bill_type==="RETURN",loss=l.profit<0;return `<tr style="${loss?"background:#fff0f0;":""}"><td>${l.bill_date}</td><td>${ret?"R-":"Q-"}${l.bill_id}${ret?' <span style="background:#dc3545;color:#fff;font-size:10px;padding:1px 6px;border-radius:8px;">RETURN</span>':(l.bill_type==="WHOLESALE"?' <span style="background:#6f42c1;color:#fff;font-size:10px;padding:1px 6px;border-radius:8px;">WHOLESALE</span>':"")}</td><td style="text-align:left;">${esc(l.customer_name)}</td><td style="text-align:left;">${esc(l.product_name)}</td><td>${l.quantity}</td><td>${money(l.rate)}</td><td>${money(l.amount)}</td><td>${money(l.cost)}</td><td style="font-weight:bold;color:${clr(l.profit)};">${money(l.profit)}</td></tr>`;}).join(""),
+        `<td colspan="6">TOTAL</td><td>${money(S.sales)}</td><td>${money(S.cost)}</td><td style="color:${clr(S.profit)};">${money(S.profit)}</td>`)}
+      ${h("Purchased in this period")}
+      ${tbl(["Date","PB No","Supplier","Product","Qty","Price ₹","Amount ₹"],d.purchases.map(x=>`<tr><td>${x.bill_date}</td><td>PB-${x.pb_id}</td><td style="text-align:left;">${esc(x.supplier_name)}</td><td style="text-align:left;">${esc(x.product_name)}</td><td>${x.quantity}</td><td>${money(x.purchase_price)}</td><td>${money(x.amount)}</td></tr>`).join(""),
+        `<td colspan="6">TOTAL PURCHASED</td><td>${money(d.purchase_total)}</td>`)}
+      ${h("Stock in hand now")}
+      ${tbl(["Product","Units","Worth ₹ (purchase price)"],d.stock.map(x=>`<tr><td style="text-align:left;">${esc(x.product_name)}</td><td>${x.units}</td><td>${money(x.worth)}</td></tr>`).join(""),
+        `<td style="text-align:left;">TOTAL</td><td>${d.stock.reduce((t,x)=>t+x.units,0)}</td><td>${money(d.stock_worth)}</td>`)}
+    `;
+    box.scrollIntoView({behavior:"smooth",block:"start"});
+  }).catch(()=>{box.innerHTML="<p style='color:#dc3545'>Could not load the statement.</p>";});
+}
+function printBrandStatement(){
+  const w=window.open("","_blank");
+  w.document.write("<html><head><title>Brand Statement</title><style>body{font-family:Arial;padding:16px;font-size:12px}table{border-collapse:collapse;width:100%;margin-bottom:10px}th,td{border:1px solid #bbb;padding:4px 6px;text-align:center}th{background:#eee}button{display:none}.scard{display:inline-block;border:1px solid #ccc;padding:4px 10px;margin:3px;border-radius:6px}h4,h2{margin:2px}</style></head><body>"+document.getElementById("brandStatement").innerHTML+"</body></html>");
+  w.document.close(); w.focus(); setTimeout(()=>w.print(),300);
 }
 
 // ── KEYBOARD NAV ───────────────────────────────────────
