@@ -101,6 +101,11 @@
           <option>Telephone</option><option>Miscellaneous</option><option>SUN AUTO</option>
         </select>
       </div>
+      <div class="f" style="width:200px;">
+        <label>Title</label>
+        <input id="fTitle" list="titleList" placeholder="Type or pick a title" autocomplete="off" onchange="loadExpenses()">
+        <datalist id="titleList"></datalist>
+      </div>
       <div class="f"><label>&nbsp;</label><button class="blue" onclick="loadExpenses()">Filter</button></div>
       <div class="f"><label>&nbsp;</label><button class="grey" onclick="clearFilter()">Clear</button></div>
     </div>
@@ -159,7 +164,7 @@ window.addEventListener("DOMContentLoaded",()=>{
   const y=now.getFullYear();const m=String(now.getMonth()+1).padStart(2,"0");
   document.getElementById("fFrom").value=`${y}-${m}-01`;
   document.getElementById("fTo").value=now.toISOString().split("T")[0];
-  loadExpenses();
+  loadExpenses();loadTitleList();
 });
 
 function addExpense(){
@@ -172,8 +177,18 @@ function addExpense(){
     if(d.error){alert("Error: "+d.error);return;}
     ["etitle","eamount","enote"].forEach(id=>document.getElementById(id).value="");
     document.getElementById("ecategory").value="";
-    loadExpenses();
+    loadExpenses();loadTitleList();
   });
+}
+
+// suggestions for the Title filter: every title already entered
+function loadTitleList(){
+  fetch(API+"/expenses-range?").then(r=>r.json()).then(all=>{
+    const seen={},list=[];
+    all.forEach(e=>{const t=String(e.title||"").trim();const k=t.toLowerCase();if(t&&!seen[k]){seen[k]=1;list.push(t);}});
+    list.sort((a,b)=>a.localeCompare(b));
+    document.getElementById("titleList").innerHTML=list.map(t=>`<option value="${t.replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;")}">`).join("");
+  }).catch(()=>{});
 }
 
 function loadExpenses(){
@@ -185,7 +200,9 @@ function loadExpenses(){
   if(to)url+="to_date="+to+"&";
   if(cat)url+="category="+encodeURIComponent(cat);
 
+  const ft=document.getElementById("fTitle").value.trim().toLowerCase();
   fetch(url).then(r=>r.json()).then(data=>{
+    if(ft) data=data.filter(e=>String(e.title||"").trim().toLowerCase().includes(ft));
     const tbody=document.getElementById("expBody");
     tbody.innerHTML="";
     let total=0;
@@ -204,7 +221,7 @@ function loadExpenses(){
         </td>
       </tr>`;
     });
-    document.getElementById("totalBox").innerHTML=`<span>Total Expenses (${from||"all"}${to?" → "+to:""}${cat?" | "+cat:""})</span>₹${total.toFixed(2)}`;
+    document.getElementById("totalBox").innerHTML=`<span>Total Expenses (${from||"all"}${to?" → "+to:""}${cat?" | "+cat:""}${ft?" | "+document.getElementById("fTitle").value.trim():""})</span>₹${total.toFixed(2)}`;
   });
 }
 
@@ -212,6 +229,7 @@ function clearFilter(){
   document.getElementById("fFrom").value="";
   document.getElementById("fTo").value="";
   document.getElementById("fCategory").value="";
+  document.getElementById("fTitle").value="";
   loadExpenses();
 }
 
@@ -239,7 +257,7 @@ function saveEdit(){
     body:JSON.stringify({title,amount:parseFloat(amount),expense_date:document.getElementById("meDate").value,category:document.getElementById("meCategory").value||"General",note:document.getElementById("meNote").value})})
   .then(r=>r.json()).then(d=>{
     if(d.error){alert("Error: "+d.error);return;}
-    closeEdit();loadExpenses();
+    closeEdit();loadExpenses();loadTitleList();
   });
 }
 
