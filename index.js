@@ -4,6 +4,12 @@ const cors = require("cors");
 const path = require("path");
 
 const app = express();
+
+// Today's date in the shop's own time zone (toISOString() gives the UTC date, i.e. yesterday before 5:30 AM IST)
+function localDate() {
+  const d = new Date();
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
 app.use(express.json());
 app.use(cors());
 
@@ -180,7 +186,7 @@ app.post("/add-batch", (req, res) => {
   if (!product_id || !purchase_price || !mrp || !quantity) {
     return res.status(400).json({ error: "product_id, purchase_price, mrp, quantity required" });
   }
-  const date = purchase_date || new Date().toISOString().split("T")[0];
+  const date = purchase_date || localDate();
   db.query(
     "INSERT INTO product_batches (product_id, purchase_price, quantity, remaining_quantity, mrp, gst_percent, purchase_date, min_stock) VALUES (?,?,?,?,?,0,?,?)",
     [product_id, purchase_price, quantity, quantity, mrp, date, min_stock || 5],
@@ -297,7 +303,7 @@ app.post("/credit-payment", (req, res) => {
   if (!customer_id || !amount) return res.status(400).json({ error: "customer_id and amount required" });
   db.query(
     "INSERT INTO credit_payments (customer_id, amount, payment_date, note) VALUES (?,?,?,?)",
-    [customer_id, amount, payment_date || new Date().toISOString().split("T")[0], note || null],
+    [customer_id, amount, payment_date || localDate(), note || null],
     (err) => {
       if (err) return res.status(500).json({ error: err.message });
       db.query("UPDATE customers SET balance = balance - ? WHERE customer_id=?", [amount, customer_id]);
@@ -324,7 +330,7 @@ app.post("/create-bill-multi", (req, res) => {
   const billType = String(bill_type || "").toUpperCase() === "WHOLESALE" ? "WHOLESALE" : "RETAIL";
   if (!items || !items.length) return res.status(400).json({ error: "No items" });
 
-  const finalDate = bill_date || new Date().toISOString().split("T")[0];
+  const finalDate = bill_date || localDate();
 
   db.query("SELECT * FROM financial_years WHERE is_active=1 LIMIT 1", (err, fyRows) => {
     const fy_id = fyRows && fyRows.length ? fyRows[0].fy_id : null;
@@ -594,7 +600,7 @@ app.post("/supplier-payment", (req, res) => {
   if (!supplier_id || !amount) return res.status(400).json({ error: "supplier_id and amount required" });
   db.query(
     "INSERT INTO supplier_payments (supplier_id, pb_id, amount, payment_date, note) VALUES (?,?,?,?,?)",
-    [supplier_id, pb_id || null, amount, payment_date || new Date().toISOString().split("T")[0], note || null],
+    [supplier_id, pb_id || null, amount, payment_date || localDate(), note || null],
     (err) => {
       if (err) return res.status(500).json({ error: err.message });
       // Reduce supplier balance
@@ -633,7 +639,7 @@ app.post("/create-purchase-bill", (req, res) => {
     if (!(parseFloat(it.selling_price) > 0)) return res.status(400).json({ error: "Row " + (n + 1) + ": invalid selling price" });
   }
 
-  const finalDate = bill_date || new Date().toISOString().split("T")[0];
+  const finalDate = bill_date || localDate();
   const total_amount = items.reduce((s, i) => s + (parseFloat(i.purchase_price) * parseInt(i.quantity)), 0);
   const paid_amount = parseFloat(initial_payment) || (payment_mode !== "CREDIT" ? total_amount : 0);
   const balance = total_amount - paid_amount;
@@ -761,7 +767,7 @@ app.post("/add-expense", (req, res) => {
   if (!title || !amount) return res.status(400).json({ error: "Title and amount required" });
   db.query(
     "INSERT INTO expenses (title, amount, expense_date, category, note) VALUES (?,?,?,?,?)",
-    [title, amount, expense_date || new Date().toISOString().split("T")[0], category || "General", note || null],
+    [title, amount, expense_date || localDate(), category || "General", note || null],
     (err, r) => {
       if (err) return res.status(500).json({ error: err.message });
       res.json({ expense_id: r.insertId });
@@ -800,10 +806,24 @@ app.get("/sales-by-date", async (req, res) => {
       FROM purchase_bills pb LEFT JOIN suppliers s ON s.supplier_id=pb.supplier_id
       WHERE DATE(pb.bill_date)=? ORDER BY pb.pb_id DESC
     `, [date]);
-    const total = r.reduce((s, b) => s + parseFloat(b.grand_total), 0);
+    const total = r.reduce((s, b) => s + parseFloat(b.grand_total), 0);            // net sales = bills - returns
     const totalProfit = r.reduce((s, b) => s + parseFloat(b.bill_profit), 0);
     const purchase_total = pur.reduce((s, p) => s + parseFloat(p.total_amount || 0), 0);
-    res.json({ total, total_profit: totalProfit, bills: r, purchases: pur, purchase_total });
+    const isRet = (b) => b.bill_type === "RETURN";
+    const gross_sales = r.filter(b => !isRet(b)).reduce((s, b) => s + parseFloat(b.grand_total), 0);
+    const returns_total = -r.filter(isRet).reduce((s, b) => s + parseFloat(b.grand_total), 0);   // shown as a positive amount
+    // Net by payment mode (returns are negative, so Cash + UPI + Credit always adds up to the net sales)
+    const byMode = { cash: 0, upi: 0, credit: 0, other: 0 };
+    for (const b of r) {
+      const m = String(b.payment_mode || "").toUpperCase();
+      byMode[m === "CASH" ? "cash" : m === "UPI" ? "upi" : m === "CREDIT" ? "credit" : "other"] += parseFloat(b.grand_total);
+    }
+    res.json({
+      total, gross_sales, returns_total, total_profit: totalProfit,
+      bill_count: r.filter(b => !isRet(b)).length, return_count: r.filter(isRet).length,
+      cash_total: byMode.cash, upi_total: byMode.upi, credit_total: byMode.credit, other_total: byMode.other,
+      bills: r, purchases: pur, purchase_total
+    });
   } catch (e) {
     res.json({ total: 0, bills: [], purchases: [], purchase_total: 0 });
   }
@@ -821,7 +841,10 @@ app.get("/monthly-profit", async (req, res) => {
   try {
     const pdb = db.promise();
     // Sales and profit are summed separately: joining bill_items would repeat grand_total once per item
-    const [sales] = await pdb.query("SELECT MONTH(bill_date) as month, SUM(grand_total) as sales FROM bills WHERE YEAR(bill_date)=? AND cancelled=0 GROUP BY MONTH(bill_date)", [y]);
+    const [sales] = await pdb.query(`SELECT MONTH(bill_date) as month, SUM(grand_total) as sales,
+        SUM(CASE WHEN bill_type<>'RETURN' THEN grand_total ELSE 0 END) as gross_sales,
+        SUM(CASE WHEN bill_type='RETURN' THEN -grand_total ELSE 0 END) as returns
+      FROM bills WHERE YEAR(bill_date)=? AND cancelled=0 GROUP BY MONTH(bill_date)`, [y]);
     const [prof] = await pdb.query(`SELECT MONTH(b.bill_date) as month, COALESCE(SUM(bi.profit),0) as gross_profit
       FROM bills b JOIN bill_items bi ON b.bill_id=bi.bill_id WHERE YEAR(b.bill_date)=? AND b.cancelled=0 GROUP BY MONTH(b.bill_date)`, [y]);
     const [expenses] = await pdb.query("SELECT MONTH(expense_date) as month, SUM(amount) as expense FROM expenses WHERE YEAR(expense_date)=? GROUP BY MONTH(expense_date)", [y]);
@@ -833,7 +856,9 @@ app.get("/monthly-profit", async (req, res) => {
       const grossProfit = num(prof, m, "gross_profit"), expAmt = num(expenses, m, "expense");
       return {
         month: m, month_name: monthNames[m],
-        sales: num(sales, m, "sales"),
+        sales: num(sales, m, "sales"),            // net: bills minus returns
+        gross_sales: num(sales, m, "gross_sales"),
+        returns: num(sales, m, "returns"),
         purchases: num(purch, m, "purchases"),   // money spent buying stock
         gross_profit: grossProfit,
         expense: expAmt,
@@ -847,13 +872,16 @@ app.get("/yearly-profit", async (req, res) => {
   const y = req.query.year || new Date().getFullYear();
   try {
     const pdb = db.promise();
-    const [[s]] = await pdb.query("SELECT SUM(grand_total) as sales FROM bills WHERE YEAR(bill_date)=? AND cancelled=0", [y]);
+    const [[s]] = await pdb.query(`SELECT SUM(grand_total) as sales,
+        SUM(CASE WHEN bill_type<>'RETURN' THEN grand_total ELSE 0 END) as gross_sales,
+        SUM(CASE WHEN bill_type='RETURN' THEN -grand_total ELSE 0 END) as returns
+      FROM bills WHERE YEAR(bill_date)=? AND cancelled=0`, [y]);
     const [[g]] = await pdb.query("SELECT COALESCE(SUM(bi.profit),0) as gross_profit FROM bills b JOIN bill_items bi ON b.bill_id=bi.bill_id WHERE YEAR(b.bill_date)=? AND b.cancelled=0", [y]);
     const [[e]] = await pdb.query("SELECT SUM(amount) as expense FROM expenses WHERE YEAR(expense_date)=?", [y]);
     const [[p]] = await pdb.query("SELECT SUM(total_amount) as purchases FROM purchase_bills WHERE YEAR(bill_date)=?", [y]);
     const sales = parseFloat(s.sales) || 0, gross_profit = parseFloat(g.gross_profit) || 0;
     const expense = parseFloat(e.expense) || 0, purchases = parseFloat(p.purchases) || 0;
-    res.json({ year: y, sales, purchases, expense, gross_profit,
+    res.json({ year: y, sales, gross_sales: parseFloat(s.gross_sales) || 0, returns: parseFloat(s.returns) || 0, purchases, expense, gross_profit,
       net_profit: gross_profit - expense, profit: gross_profit - expense });
   } catch (err) {
     res.json({ sales: 0, purchases: 0, expense: 0, gross_profit: 0, net_profit: 0, year: y });
@@ -924,7 +952,7 @@ app.get("/stock-alert", (req, res) => {
 app.post("/create-quotation", (req, res) => {
   let { items, customer_id, customer_name, customer_phone, quot_date, note } = req.body;
   if (!items || !items.length) return res.status(400).json({ error: "No items" });
-  const finalDate = quot_date || new Date().toISOString().split("T")[0];
+  const finalDate = quot_date || localDate();
   const total_amount = items.reduce((s, i) => s + parseFloat(i.rate) * parseInt(i.quantity), 0);
   const discount_total = items.reduce((s, i) => s + parseFloat(i.discount_amt || 0), 0);
   const net_amount = total_amount - discount_total;
@@ -1032,7 +1060,7 @@ app.post("/convert-quotation/:id", (req, res) => {
   const quot_id = req.params.id;
   const { payment_mode, items, bill_date } = req.body;
   if (!items || !items.length) return res.status(400).json({ error: "No items" });
-  const finalDate = bill_date || new Date().toISOString().split("T")[0];
+  const finalDate = bill_date || localDate();
   db.query("SELECT * FROM quotations WHERE quot_id=?", [quot_id], (err, rows) => {
     if (err || !rows.length) return res.status(404).json({ error: "Not found" });
     if (rows[0].status === "CONVERTED") return res.status(400).json({ error: "Already converted" });
@@ -1679,7 +1707,7 @@ app.get("/supplier-statement/:id", (req, res) => {
 
 // Bill stats - today count, total count, last bill no
 app.get("/bill-stats", (req, res) => {
-  const today = new Date().toISOString().split("T")[0];
+  const today = localDate();
   db.query(`
     SELECT
       SUM(CASE WHEN bill_type<>'RETURN' THEN 1 ELSE 0 END) as total_bills,
@@ -1957,7 +1985,7 @@ app.post("/create-return", async (req, res) => {
     // ---- save ----
     const [fy] = await pdb.query("SELECT fy_id FROM financial_years WHERE is_active=1 LIMIT 1");
     const fy_id = fy.length ? fy[0].fy_id : null;
-    const finalDate = bill_date || new Date().toISOString().split("T")[0];
+    const finalDate = bill_date || localDate();
     if (!cust_id && walkin_name) {
       const [ex] = await pdb.query("SELECT customer_id FROM customers WHERE LOWER(TRIM(name))=LOWER(?) ORDER BY customer_id LIMIT 1", [String(walkin_name).trim()]);
       if (ex.length) { cust_id = ex[0].customer_id; }

@@ -175,7 +175,8 @@ const API = "http://localhost:3000";
 if(!sessionStorage.getItem("loggedIn")) window.location.href = "login.html";
 
 const now = new Date();
-document.getElementById("salesDate").value = now.toISOString().split("T")[0];
+const todayStr = now.getFullYear()+"-"+String(now.getMonth()+1).padStart(2,"0")+"-"+String(now.getDate()).padStart(2,"0");   // local date, not UTC
+document.getElementById("salesDate").value = todayStr;
 document.getElementById("monthlyYear").value = now.getFullYear();
 document.getElementById("yearlyYear").value = now.getFullYear();
 document.getElementById("fyStart").value = now.getFullYear()+"-04-01";
@@ -186,7 +187,7 @@ document.getElementById("fyLabelInput").value = now.getFullYear()+"-"+(now.getFu
 const bfrom = document.getElementById("brandFrom");
 const bto = document.getElementById("brandTo");
 bfrom.value = now.getFullYear()+"-"+String(now.getMonth()+1).padStart(2,"0")+"-01";
-bto.value = now.toISOString().split("T")[0];
+bto.value = todayStr;
 
 let profitUnlocked = false;
 let monthlyData = [];
@@ -220,6 +221,8 @@ function loadSalesByDate(){
     const totalProfit = parseFloat(d.total_profit||0);
     const totalSales  = parseFloat(d.total||0);
     const profitPct   = totalSales>0?((totalProfit/totalSales)*100).toFixed(1):"0.0";
+    const retAmt      = parseFloat(d.returns_total||0);
+    const grossAmt    = parseFloat(d.gross_sales!=null?d.gross_sales:totalSales);
 
     let rows = d.bills.map(b=>{
       const profit      = parseFloat(b.bill_profit||0);
@@ -260,10 +263,21 @@ function loadSalesByDate(){
     div.innerHTML=`
       <div style="display:flex;gap:10px;flex-wrap:wrap;margin:10px 0;">
         <div class="scard blue" style="flex:none;padding:8px 16px;">
-          <h4>Total Sales</h4><h2>₹${totalSales.toFixed(2)}</h2>
+          <h4>Total Sales${retAmt>0?" (after returns)":""}</h4><h2>₹${totalSales.toFixed(2)}</h2>
+        </div>
+        ${retAmt>0?`<div class="scard" style="flex:none;padding:8px 16px;background:#f0f4f8;font-size:12px;">
+          <h4>Bills ₹${grossAmt.toFixed(2)}</h4><h4 style="color:#dc3545;">− Returns ₹${retAmt.toFixed(2)}</h4></div>`:""}
+        <div class="scard" style="flex:none;padding:8px 16px;background:#f0f4f8;">
+          <h4>Bills Count</h4><h2>${d.bill_count!=null?d.bill_count:d.bills.length}</h2>${d.return_count?`<h4>+ ${d.return_count} return${d.return_count>1?"s":""}</h4>`:""}
         </div>
         <div class="scard" style="flex:none;padding:8px 16px;background:#f0f4f8;">
-          <h4>Bills Count</h4><h2>${d.bills.length}</h2>
+          <h4>Cash</h4><h2>₹${parseFloat(d.cash_total||0).toFixed(2)}</h2>
+        </div>
+        <div class="scard" style="flex:none;padding:8px 16px;background:#f0f4f8;">
+          <h4>UPI</h4><h2>₹${parseFloat(d.upi_total||0).toFixed(2)}</h2>
+        </div>
+        <div class="scard" style="flex:none;padding:8px 16px;background:#fff3cd;">
+          <h4>Credit (not received yet)</h4><h2>₹${parseFloat(d.credit_total||0).toFixed(2)}</h2>
         </div>
         ${purCard}
         ${profitCards}
@@ -311,11 +325,13 @@ function renderMonthly(){
   const totalGross = data.reduce((s,d)=>s+(d.gross_profit||0),0);
   const totalExp = data.reduce((s,d)=>s+(d.expense||0),0);
   const totalPur = data.reduce((s,d)=>s+(d.purchases||0),0);
+  const totalRet = data.reduce((s,d)=>s+(d.returns||0),0);
   const totalNet = data.reduce((s,d)=>s+(d.net_profit||0),0);
 
   // Summary cards — sales always, profit hidden
   document.getElementById("monthlySummaryCards").innerHTML=`
-    <div class="scard blue"><h4>Total Sales</h4><h2>₹${totalSales.toFixed(2)}</h2></div>
+    <div class="scard blue"><h4>Total Sales${totalRet>0?" (after returns)":""}</h4><h2>₹${totalSales.toFixed(2)}</h2></div>
+    ${totalRet>0?`<div class="scard red"><h4>Returns (already deducted)</h4><h2>₹${totalRet.toFixed(2)}</h2></div>`:""}
     <div class="scard orange"><h4>Total Purchases</h4><h2>₹${totalPur.toFixed(2)}</h2></div>
     <div class="scard"><h4>Remaining (Sales − Purchases)</h4><h2 style="color:${(totalSales-totalPur)>=0?"#28a745":"#dc3545"};">₹${(totalSales-totalPur).toFixed(2)}</h2></div>
     ${profitUnlocked?`
@@ -372,7 +388,8 @@ function loadYearly(){
   const year = document.getElementById("yearlyYear").value;
   fetch(API+"/yearly-profit?year="+year).then(r=>r.json()).then(d=>{
     document.getElementById("yearlySummary").innerHTML=`
-      <div class="scard blue"><h4>Year ${d.year} Sales</h4><h2>₹${parseFloat(d.sales||0).toFixed(2)}</h2></div>
+      <div class="scard blue"><h4>Year ${d.year} Sales${d.returns>0?" (after returns)":""}</h4><h2>₹${parseFloat(d.sales||0).toFixed(2)}</h2></div>
+      ${d.returns>0?`<div class="scard red"><h4>Returns (already deducted)</h4><h2>₹${parseFloat(d.returns).toFixed(2)}</h2></div>`:""}
       <div class="scard purple"><h4>Purchases</h4><h2>₹${parseFloat(d.purchases||0).toFixed(2)}</h2></div>
       <div class="scard"><h4>Remaining (Sales − Purchases)</h4><h2 style="color:${(d.sales-(d.purchases||0))>=0?"#28a745":"#dc3545"};">₹${(parseFloat(d.sales||0)-parseFloat(d.purchases||0)).toFixed(2)}</h2></div>
       <div class="scard orange"><h4>Gross Profit</h4><h2>₹${parseFloat(d.gross_profit||0).toFixed(2)}</h2></div>
