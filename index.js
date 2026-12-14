@@ -1698,24 +1698,34 @@ app.get("/search-bills-by-phone", (req, res) => {
 });
 
 // Outstanding credit bills
+// Outstanding credits: a customer's balance is ONE amount, so it is shared across that customer's credit bills
+// (newest bill first, since payments clear the oldest bills first) instead of being repeated on every bill.
 app.get("/outstanding-credits", (req, res) => {
   db.query(`
     SELECT b.bill_id, b.bill_date, b.grand_total,
            COALESCE(c.name, 'Walk-in') as customer_name,
            c.phone, c.customer_id,
-           COALESCE(c.balance, 0) as outstanding
+           COALESCE(c.balance, 0) as customer_balance
     FROM bills b
-    LEFT JOIN customers c ON b.customer_id=c.customer_id
+    JOIN customers c ON b.customer_id=c.customer_id
     WHERE b.payment_mode='CREDIT' AND b.cancelled=0
       AND COALESCE(c.balance, 0) > 0 AND b.bill_type <> 'RETURN'
-    ORDER BY b.bill_date DESC
+    ORDER BY c.customer_id, b.bill_date DESC, b.bill_id DESC
   `, (err, r) => {
     if (err) return res.json([]);
-    res.json(r);
+    const left = {};                       // balance still to be placed on older bills, per customer
+    const out = [];
+    for (const row of r) {
+      if (left[row.customer_id] === undefined) left[row.customer_id] = parseFloat(row.customer_balance) || 0;
+      const amt = parseFloat(row.grand_total) || 0;
+      const alloc = Math.min(amt, Math.max(0, left[row.customer_id]));
+      left[row.customer_id] -= alloc;
+      if (alloc >= 0.005) out.push({ ...row, outstanding: Math.round(alloc * 100) / 100 });
+    }
+    out.sort((x, y) => new Date(y.bill_date) - new Date(x.bill_date) || y.bill_id - x.bill_id);
+    res.json(out);
   });
 });
-
-
 
 // Update supplier details
 app.put("/supplier/:id", (req, res) => {

@@ -139,7 +139,7 @@
 </div>
 <div class="prod-drop" id="prodDrop"></div>
 <script>
-const API="http://localhost:3000";
+const API = (["localhost","127.0.0.1",""].includes(location.hostname)) ? "http://localhost:3000" : "http://" + location.hostname + ":3000";   // works from other computers on the shop network
 const SHOP="SUN CERAMIC",PHONE_NO="9942607766";
 if(!sessionStorage.getItem("loggedIn"))window.location.href="login.html";
 let allCustomers=[],allProducts=[],currentBill=null;
@@ -166,8 +166,12 @@ function loadOutstanding(){
     tbody.innerHTML="";
     if(!data || !data.length){tbody.innerHTML=`<tr><td colspan="7" style="color:#888;">No outstanding credits</td></tr>`;document.getElementById("outstandingTotal").innerText="";return;}
     let total=0;
+    const owed={};                         // each customer's balance counted once
+    data.forEach(b=>{owed[b.customer_id]=parseFloat(b.customer_balance)||0;});
+    Object.values(owed).forEach(v=>total+=v);
+    let shown=0;
     data.forEach(b=>{
-      const out=parseFloat(b.outstanding)||0;total+=out;
+      const out=parseFloat(b.outstanding)||0;shown+=out;
       tbody.innerHTML+=`<tr>
         <td style="text-align:left;font-weight:bold;color:#dc3545;">${b.customer_name}</td>
         <td>${b.phone||"-"}</td>
@@ -178,7 +182,8 @@ function loadOutstanding(){
         <td><button onclick="viewBill(${b.bill_id})" style="padding:4px 10px;font-size:12px;">View</button></td>
       </tr>`;
     });
-    document.getElementById("outstandingTotal").innerText="Total Outstanding: ₹"+total.toFixed(2);
+    document.getElementById("outstandingTotal").innerText="Total Outstanding: ₹"+total.toFixed(2)
+      +(total-shown>0.5?"  (₹"+(total-shown).toFixed(2)+" is older balance not tied to a listed bill)":"");
   }).catch(()=>{});
 }
 // Name search
