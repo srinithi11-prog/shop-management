@@ -93,11 +93,22 @@
     <button onclick="addProduct()">✅ Add Product</button>
   </div>
 
+  <!-- Stock Check results -->
+  <div class="card" id="stockCheckCard" style="display:none;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+      <h3>🔍 Stock Check</h3>
+      <button onclick="document.getElementById('stockCheckCard').style.display='none'" style="padding:5px 12px;font-size:12px;background:#888;">✖ Close</button>
+    </div>
+    <p style="font-size:12px;color:#666;margin:6px 0 10px;">Compares the stock shown for each batch with what the purchases and bills say it should be (bought − sold, returns added back, cancelled bills ignored). Nothing changes unless you press Fix.</p>
+    <div id="stockCheckBody">…</div>
+  </div>
+
   <!-- Product List -->
   <div class="card">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px;">
       <h3>Product List</h3>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button onclick="openStockCheck()" style="padding:6px 12px;font-size:12px;background:#6f42c1;">🔍 Stock Check</button>
         <input id="searchProd" placeholder="Search code or name..." oninput="searchProducts()" style="width:200px;">
         <select id="brandFilter" onchange="searchProducts()" style="width:140px;">
           <option value="">All Brands</option>
@@ -190,7 +201,7 @@
 </div>
 
 <script>
-const API="http://localhost:3000";
+const API = (["localhost","127.0.0.1",""].includes(location.hostname)) ? "http://localhost:3000" : "http://" + location.hostname + ":3000";   // works from other computers on the shop network
 if(!sessionStorage.getItem("loggedIn"))window.location.href="login.html";
 
 let allProducts=[],filteredProducts=[],currentPage=1,currentModalIdx=0;
@@ -281,6 +292,30 @@ window.addEventListener("DOMContentLoaded",()=>{
     });
   });
 });
+
+
+// ── STOCK CHECK ───────────────────────────────────────
+function openStockCheck(){
+  const card=document.getElementById("stockCheckCard"),box=document.getElementById("stockCheckBody");
+  card.style.display="block";box.innerHTML="Checking…";card.scrollIntoView({behavior:"smooth"});
+  fetch(API+"/stock-check").then(r=>r.json()).then(d=>{
+    if(d.error){box.innerHTML="<span style='color:#dc3545'>"+d.error+"</span>";return;}
+    if(!d.wrong.length){box.innerHTML=`<p style="color:#28a745;font-weight:bold;">✅ All ${d.checked} stock batches match the bills.</p>`;return;}
+    const e=t=>String(t==null?"":t).replace(/&/g,"&amp;").replace(/</g,"&lt;");
+    box.innerHTML=`<p style="color:#dc3545;font-weight:bold;">${d.wrong.length} of ${d.checked} batches do not match:</p>
+    <div style="overflow-x:auto;"><table><thead><tr><th>Product</th><th>Price ₹</th><th>Bought</th><th>Sold (net)</th><th>Shown now</th><th>Should be</th><th>Difference</th><th></th></tr></thead><tbody>`+
+    d.wrong.map(x=>`<tr><td style="text-align:left;">${e(x.product_name)}${x.brand?" <span style='color:#888;font-size:11px;'>("+e(x.brand)+")</span>":""}</td><td>${x.mrp.toFixed(2)}</td><td>${x.bought}</td><td>${x.sold}</td><td style="font-weight:bold;">${x.shown}</td><td style="font-weight:bold;color:#28a745;">${x.expected}</td><td style="color:#dc3545;font-weight:bold;">${x.diff>0?"+":""}${x.diff}</td><td><button onclick="fixStock(${x.batch_id},'${e(x.product_name).replace(/'/g,"\\'")}',${x.shown},${x.expected})" style="padding:3px 9px;font-size:12px;">Fix</button></td></tr>`).join("")+`</tbody></table></div>`;
+  }).catch(()=>{box.innerHTML="<span style='color:#dc3545'>Could not run the check.</span>";});
+}
+function fixStock(id,name,shown,expected){
+  if(!confirm("Set the stock of "+name+" from "+shown+" to "+expected+"?"))return;
+  fetch(API+"/stock-fix/"+id,{method:"POST"}).then(r=>r.json()).then(d=>{
+    if(d.error){alert(d.error);return;}
+    openStockCheck();loadWorth();applyFilter();
+  });
+}
+// keep the stock figures current when you come back to this page (e.g. after billing on another computer)
+document.addEventListener("visibilitychange",()=>{ if(!document.hidden){ try{loadWorth();applyFilter();}catch(e){} } });
 
 function loadWorth(){
   fetch(API+"/stock-worth").then(r=>r.json()).then(d=>{

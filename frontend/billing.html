@@ -239,7 +239,7 @@
 </div>
 <div class="prod-drop" id="prodDrop"></div>
 <script>
-const API="http://localhost:3000";
+const API = (["localhost","127.0.0.1",""].includes(location.hostname)) ? "http://localhost:3000" : "http://" + location.hostname + ":3000";   // works from other computers on the shop network
 const SHOP="SUN CERAMIC",PHONE="9942607766";
 if(!sessionStorage.getItem("loggedIn"))window.location.href="login.html";
 let rowCount=0,allProducts=[],allRegular=[],currentBill=null;
@@ -463,6 +463,7 @@ function getBillDate(){if(document.getElementById("dateOption").value==="custom"
 let submitting=false;
 async function submitBill(){
   if(submitting)return;
+  let allowOver=false;
   const payment_mode=document.getElementById("paymentType").value;
   const bill_date=getBillDate();if(!bill_date)return;
   const customer_id=document.getElementById("custId").value;
@@ -495,9 +496,13 @@ async function submitBill(){
       const nm=document.getElementById("pname_"+i);label[k]=(nm&&nm.value)||"Item "+i;
     }
     const short=Object.keys(need).filter(k=>need[k]>stock[k]).map(k=>"• "+label[k]+": billing "+need[k]+", only "+stock[k]+" in stock");
-    if(short.length&&!confirm("Not enough stock:\n"+short.join("\n")+"\n\nSave the bill anyway?"))return;
+    if(short.length){
+      if(!confirm("Not enough stock:\n"+short.join("\n")+"\n\nSave the bill anyway?"))return;
+      allowOver=true;     // the shopkeeper confirmed it
+    }
   }
   const body={items,payment_mode,customer_id:customer_id||null,bill_date};
+  if(allowOver)body.allow_oversell=true;
   if(billType==="RETURN"){
     body.refund_mode=payment_mode;
     if(payment_mode==="CREDIT"&&!customer_id){alert("To reduce a customer's credit, pick the regular customer first (or choose Cash / UPI).");return;}

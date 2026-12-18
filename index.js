@@ -151,6 +151,41 @@ app.delete("/product/:id", (req, res) => {
   );
 });
 
+// ── STOCK CHECK (read-only): compares each batch's stock with what its purchases and bills say it should be ──
+// expected = units bought - units taken by bills that are not cancelled (+ units back from restocked returns)
+const STOCK_CHECK_SQL = `
+  SELECT pb.batch_id, p.product_id, p.name AS product_name, p.brand, pb.mrp, pb.quantity AS bought, pb.remaining_quantity AS shown,
+         COALESCE(SUM(CASE WHEN b.bill_id IS NULL OR b.cancelled=1 THEN 0
+                           WHEN bi.quantity > 0 THEN bi.quantity - COALESCE(bi.short_qty,0)
+                           WHEN bi.restocked = 1 THEN bi.quantity ELSE 0 END), 0) AS net_sold
+  FROM product_batches pb
+  JOIN products p ON p.product_id = pb.product_id
+  LEFT JOIN bill_items bi ON bi.batch_id = pb.batch_id
+  LEFT JOIN bills b ON b.bill_id = bi.bill_id
+  GROUP BY pb.batch_id, p.product_id, p.name, p.brand, pb.mrp, pb.quantity, pb.remaining_quantity`;
+app.get("/stock-check", async (req, res) => {
+  try {
+    const [r] = await db.promise().query(STOCK_CHECK_SQL);
+    const all = r.map(x => {
+      const expected = Math.max(0, x.bought - parseFloat(x.net_sold));
+      return { batch_id: x.batch_id, product_id: x.product_id, product_name: x.product_name, brand: x.brand,
+               mrp: parseFloat(x.mrp), bought: x.bought, sold: parseFloat(x.net_sold), shown: x.shown, expected, diff: x.shown - expected };
+    });
+    res.json({ checked: all.length, wrong: all.filter(x => x.diff !== 0) });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// sets ONE batch to the figure the bills say it should be (only when the user presses Fix)
+app.post("/stock-fix/:batch_id", async (req, res) => {
+  try {
+    const pdb = db.promise();
+    const [r] = await pdb.query(STOCK_CHECK_SQL.replace("GROUP BY", "WHERE pb.batch_id = ? GROUP BY"), [req.params.batch_id]);
+    if (!r.length) return res.status(404).json({ error: "Batch not found" });
+    const expected = Math.max(0, r[0].bought - parseFloat(r[0].net_sold));
+    await pdb.query("UPDATE product_batches SET remaining_quantity=? WHERE batch_id=?", [expected, req.params.batch_id]);
+    res.json({ success: true, was: r[0].shown, now: expected });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 app.get("/stock-worth", (req, res) => {
   db.query("SELECT SUM(remaining_quantity * mrp) as worth FROM product_batches", (err, r) => {
     if (err) return res.json({ worth: 0 });
@@ -325,108 +360,108 @@ app.get("/credit-payments/:customer_id", (req, res) => {
 });
 
 // ================= SALES BILLING =================
-app.post("/create-bill-multi", (req, res) => {
-  let { items, payment_mode, customer_id, walkin_name, walkin_phone, bill_date, bill_type, save_as_regular } = req.body;
-  const billType = String(bill_type || "").toUpperCase() === "WHOLESALE" ? "WHOLESALE" : "RETAIL";
-  if (!items || !items.length) return res.status(400).json({ error: "No items" });
+app.post("/create-bill-multi", async (req, res) => {
+  const pdb = db.promise();
+  const undo = { billId: null, custId: null, batches: [] };      // so a half-saved bill can be put back
+  try {
+    let { items, payment_mode, customer_id, walkin_name, walkin_phone, bill_date, bill_type, save_as_regular, allow_oversell } = req.body;
+    const billType = String(bill_type || "").toUpperCase() === "WHOLESALE" ? "WHOLESALE" : "RETAIL";
+    if (!Array.isArray(items) || !items.length) return res.status(400).json({ error: "No items" });
+    const finalDate = bill_date || localDate();
+    const okOversell = (allow_oversell === true || allow_oversell === "true" || allow_oversell === 1);
 
-  const finalDate = bill_date || localDate();
+    // ---- 1. check every row BEFORE anything is saved ----
+    const rows = [];
+    for (let n = 0; n < items.length; n++) {
+      const it = items[n], label = "Row " + (n + 1);
+      const batch_id = parseInt(it.batch_id), qty = parseInt(it.quantity);
+      if (!batch_id) return res.status(400).json({ error: label + ": select the product and its price/batch" });
+      if (!(qty > 0)) return res.status(400).json({ error: label + ": quantity must be 1 or more" });
+      rows.push({ label, batch_id, qty, rate: parseFloat(it.rate), total: parseFloat(it.total_amount) });
+    }
+    const [bs] = await pdb.query(
+      "SELECT pb.*, p.hsn_code, p.name AS product_name FROM product_batches pb JOIN products p ON pb.product_id=p.product_id WHERE pb.batch_id IN (?)",
+      [[...new Set(rows.map(r => r.batch_id))]]);
+    const bMap = new Map(bs.map(b => [b.batch_id, b]));
+    const need = new Map();                                       // units wanted per batch (same batch may appear twice)
+    for (const r of rows) {
+      const b = bMap.get(r.batch_id);
+      if (!b) return res.status(400).json({ error: r.label + ": that stock batch no longer exists, please reload the page and select the product again" });
+      r.b = b;
+      r.rate = r.rate > 0 ? r.rate : parseFloat(b.mrp);
+      r.total = r.total > 0 ? r.total : r.rate * r.qty;
+      need.set(r.batch_id, (need.get(r.batch_id) || 0) + r.qty);
+    }
+    if (!okOversell) {
+      const short = [];
+      for (const [bid, n] of need) {
+        const b = bMap.get(bid);
+        if (n > b.remaining_quantity) short.push(b.product_name + ": " + b.remaining_quantity + " in stock, bill needs " + n);
+      }
+      if (short.length) return res.status(409).json({ code: "INSUFFICIENT_STOCK", error: "Not enough stock — " + short.join("; ") });
+    }
+    const grand_total = Math.round(rows.reduce((s, r) => s + r.total, 0) * 100) / 100;
 
-  db.query("SELECT * FROM financial_years WHERE is_active=1 LIMIT 1", (err, fyRows) => {
-    const fy_id = fyRows && fyRows.length ? fyRows[0].fy_id : null;
-
-    const next = (cust_id) => {
-      const grand_total = items.reduce((s, i) => s + (parseFloat(i.total_amount) || 0), 0);
-
-      db.query(
-        "INSERT INTO bills (bill_date, payment_mode, customer_id, fy_id, grand_total, cancelled, bill_type) VALUES (?,?,?,?,?,0,?)",
-        [finalDate, payment_mode, cust_id || null, fy_id, grand_total, billType],
-        (err, result) => {
-          if (err) return res.status(500).json({ error: err.message });
-          const bill_id = result.insertId;
-          let processed = 0;
-
-          items.forEach(item => {
-            const { batch_id, quantity, rate, total_amount } = item;
-            db.query(
-              "SELECT pb.*, p.hsn_code, p.name as product_name FROM product_batches pb JOIN products p ON pb.product_id=p.product_id WHERE pb.batch_id=?",
-              [batch_id],
-              (err, r) => {
-                if (err || !r.length) {
-                  processed++;
-                  if (processed === items.length) return res.json({ bill_id, total: grand_total, customer_id: cust_id || null });
-                  return;
-                }
-                const b = r[0];
-                const finalRate = parseFloat(rate) || parseFloat(b.mrp);
-                const finalTotal = parseFloat(total_amount) || finalRate * quantity;
-                const profit = (finalRate - parseFloat(b.purchase_price)) * quantity;
-
-                db.query(
-                  "INSERT INTO bill_items (bill_id, batch_id, product_id, quantity, selling_price, total_amount, profit, hsn_code, gst_percent, cgst, sgst) VALUES (?,?,?,?,?,?,?,?,0,0,0)",
-                  [bill_id, batch_id, b.product_id || null, quantity, finalRate, finalTotal, profit, b.hsn_code || ""]
-                );
-
-                // Use atomic UPDATE to avoid race conditions
-                // Deduct stock: remaining = MAX(0, remaining - quantity)
-                db.query(
-                  "UPDATE product_batches SET remaining_quantity = GREATEST(0, remaining_quantity - ?) WHERE batch_id=?",
-                  [quantity, batch_id],
-                  () => {
-                    // Check if stock is now 0 - set to 0 (don't delete so product still visible)
-                    db.query(
-                      "SELECT remaining_quantity FROM product_batches WHERE batch_id=?",
-                      [batch_id],
-                      (e2, r2) => {
-                        if (r2 && r2.length && r2[0].remaining_quantity <= 0) {
-                          // Set to exactly 0
-                          db.query("UPDATE product_batches SET remaining_quantity=0 WHERE batch_id=?", [batch_id]);
-                        }
-                        processed++;
-                        if (processed === items.length) {
-                          if (payment_mode === "CREDIT" && cust_id) {
-                            db.query("UPDATE customers SET balance = balance + ? WHERE customer_id=?", [grand_total, cust_id]);
-                          }
-                          return res.json({ bill_id, total: grand_total, customer_id: cust_id || null });
-                        }
-                      }
-                    );
-                  }
-                );
-              }
-            );
-          });
-        }
-      );
-    };
-
-    // Create walk-in customer for ALL payment types
-    if (!customer_id && walkin_name) {
+    // ---- 2. customer ----
+    const [fyRows] = await pdb.query("SELECT * FROM financial_years WHERE is_active=1 LIMIT 1");
+    const fy_id = fyRows.length ? fyRows[0].fy_id : null;
+    let cust_id = customer_id || null;
+    if (!cust_id && walkin_name) {
       const wantRegular = (save_as_regular === true || save_as_regular === "true" || save_as_regular === 1 || payment_mode === "CREDIT") ? 1 : 0;
       const wname = String(walkin_name).trim();
       // Same name = same customer: reuse it instead of creating a duplicate each bill
-      db.query("SELECT customer_id FROM customers WHERE LOWER(TRIM(name))=LOWER(?) ORDER BY customer_id LIMIT 1", [wname], (e0, found) => {
-        if (e0) return res.status(500).json({ error: e0.message });
-        if (found.length) {
-          const cid = found[0].customer_id;
-          return db.query(
-            "UPDATE customers SET is_regular = GREATEST(COALESCE(is_regular,0), ?), phone = COALESCE(NULLIF(phone,''), ?) WHERE customer_id=?",
-            [wantRegular, walkin_phone || null, cid],
-            (e1) => { if (e1) return res.status(500).json({ error: e1.message }); next(cid); });
-        }
-        db.query(
-          "INSERT INTO customers (name, phone, balance, is_regular) VALUES (?,?,0,?)",
-          [wname, walkin_phone || null, wantRegular],
-          (err, r) => {
-            if (err) return res.status(500).json({ error: err.message });
-            next(r.insertId);
-          }
-        );
-      });
-    } else {
-      next(customer_id);
+      const [found] = await pdb.query("SELECT customer_id FROM customers WHERE LOWER(TRIM(name))=LOWER(?) ORDER BY customer_id LIMIT 1", [wname]);
+      if (found.length) {
+        cust_id = found[0].customer_id;
+        await pdb.query("UPDATE customers SET is_regular = GREATEST(COALESCE(is_regular,0), ?), phone = COALESCE(NULLIF(phone,''), ?) WHERE customer_id=?",
+          [wantRegular, walkin_phone || null, cust_id]);
+      } else {
+        const [c] = await pdb.query("INSERT INTO customers (name, phone, balance, is_regular) VALUES (?,?,0,?)", [wname, walkin_phone || null, wantRegular]);
+        cust_id = c.insertId; undo.custId = c.insertId;
+      }
     }
-  });
+
+    // ---- 3. bill + lines + stock, one after the other ----
+    const [br] = await pdb.query(
+      "INSERT INTO bills (bill_date, payment_mode, customer_id, fy_id, grand_total, cancelled, bill_type) VALUES (?,?,?,?,?,0,?)",
+      [finalDate, payment_mode, cust_id, fy_id, grand_total, billType]);
+    const bill_id = br.insertId; undo.billId = bill_id;
+    const shortages = [];
+    for (const r of rows) {
+      // take stock atomically; only what is really there can be taken (the rest is recorded as short_qty so a cancel gives back exactly what was taken)
+      const [cur] = await pdb.query("SELECT remaining_quantity FROM product_batches WHERE batch_id=?", [r.batch_id]);
+      const have = Math.max(0, cur.length ? cur[0].remaining_quantity : 0);
+      const take = Math.min(have, r.qty);
+      const [u] = await pdb.query(
+        "UPDATE product_batches SET remaining_quantity = remaining_quantity - ? WHERE batch_id=? AND remaining_quantity >= ?", [take, r.batch_id, take]);
+      let took = u.affectedRows ? take : 0;
+      if (!u.affectedRows && take > 0) {                          // someone else billed it a moment ago: retry once with what is left now
+        const [cur2] = await pdb.query("SELECT remaining_quantity FROM product_batches WHERE batch_id=?", [r.batch_id]);
+        const t2 = Math.min(Math.max(0, cur2.length ? cur2[0].remaining_quantity : 0), r.qty);
+        const [u2] = await pdb.query("UPDATE product_batches SET remaining_quantity = remaining_quantity - ? WHERE batch_id=? AND remaining_quantity >= ?", [t2, r.batch_id, t2]);
+        took = u2.affectedRows ? t2 : 0;
+      }
+      if (took > 0) undo.batches.push([r.batch_id, took]);
+      const shortQty = r.qty - took;
+      if (shortQty > 0) shortages.push(r.b.product_name + " (" + shortQty + " short)");
+      if (shortQty > 0 && !okOversell) throw new Error("Stock changed while saving: " + r.b.product_name + " has only " + took + " left. Please try again.");
+      const profit = Math.round((r.rate - parseFloat(r.b.purchase_price)) * r.qty * 100) / 100;
+      await pdb.query(
+        "INSERT INTO bill_items (bill_id, batch_id, product_id, quantity, selling_price, total_amount, profit, hsn_code, gst_percent, cgst, sgst, short_qty) VALUES (?,?,?,?,?,?,?,?,0,0,0,?)",
+        [bill_id, r.batch_id, r.b.product_id || null, r.qty, r.rate, r.total, profit, r.b.hsn_code || "", shortQty]);
+    }
+    if (payment_mode === "CREDIT" && cust_id) {
+      await pdb.query("UPDATE customers SET balance = balance + ? WHERE customer_id=?", [grand_total, cust_id]);
+    }
+    res.json({ bill_id, total: grand_total, customer_id: cust_id || null, short: shortages });
+  } catch (err) {
+    try {                                                          // put everything back the way it was
+      for (const [bid, q] of undo.batches) await pdb.query("UPDATE product_batches SET remaining_quantity = remaining_quantity + ? WHERE batch_id=?", [q, bid]);
+      if (undo.billId) { await pdb.query("DELETE FROM bill_items WHERE bill_id=?", [undo.billId]); await pdb.query("DELETE FROM bills WHERE bill_id=?", [undo.billId]); }
+      if (undo.custId) await pdb.query("DELETE FROM customers WHERE customer_id=?", [undo.custId]);
+    } catch (e) { /* nothing more we can do */ }
+    if (!res.headersSent) res.status(500).json({ error: "Could not save the bill: " + err.message });
+  }
 });
 
 app.get("/bill/:id", (req, res) => {
@@ -538,7 +573,7 @@ app.post("/cancel-bill/:id", (req, res) => {
             // Batch exists - restore stock atomically
             db.query(
               "UPDATE product_batches SET remaining_quantity = remaining_quantity + ? WHERE batch_id=?",
-              [item.quantity, item.batch_id],
+              [Math.max(0, item.quantity - (item.short_qty || 0)), item.batch_id],     // give back only what the bill really took
               () => onDone()
             );
           } else if (item.product_id) {
@@ -1056,59 +1091,78 @@ app.put("/update-quotation/:id", (req, res) => {
   });
 });
 
-app.post("/convert-quotation/:id", (req, res) => {
+app.post("/convert-quotation/:id", async (req, res) => {
+  const pdb = db.promise();
   const quot_id = req.params.id;
-  const { payment_mode, items, bill_date } = req.body;
-  if (!items || !items.length) return res.status(400).json({ error: "No items" });
-  const finalDate = bill_date || localDate();
-  db.query("SELECT * FROM quotations WHERE quot_id=?", [quot_id], (err, rows) => {
-    if (err || !rows.length) return res.status(404).json({ error: "Not found" });
-    if (rows[0].status === "CONVERTED") return res.status(400).json({ error: "Already converted" });
-    const quot = rows[0];
-    db.query("SELECT * FROM financial_years WHERE is_active=1 LIMIT 1", (e, fyRows) => {
-      const fy_id = fyRows && fyRows.length ? fyRows[0].fy_id : null;
-      const grand_total = items.reduce((s, i) => s + parseFloat(i.total_amount), 0);
-      db.query("INSERT INTO bills (bill_date, payment_mode, customer_id, fy_id, grand_total, cancelled) VALUES (?,?,?,?,?,0)",
-        [finalDate, payment_mode, quot.customer_id || null, fy_id, grand_total],
-        (err2, result) => {
-          if (err2) return res.status(500).json({ error: err2.message });
-          const bill_id = result.insertId;
-          let processed = 0;
-          items.forEach(item => {
-            if (item.batch_id) {
-              db.query("SELECT * FROM product_batches WHERE batch_id=?", [item.batch_id], (e3, batches) => {
-                if (batches && batches.length) {
-                  db.query(
-                    "UPDATE product_batches SET remaining_quantity = GREATEST(0, remaining_quantity - ?) WHERE batch_id=?",
-                    [item.quantity, item.batch_id]
-                  );
-                }
-              });
-            }
-            db.query("INSERT INTO bill_items (bill_id, batch_id, product_id, quantity, selling_price, total_amount, profit, hsn_code, gst_percent, cgst, sgst) VALUES (?,?,?,?,?,?,0,'',0,0,0)",
-              [bill_id, item.batch_id || null, item.product_id || null, item.quantity, item.rate, item.total_amount],
-              () => {
-                processed++;
-                if (processed === items.length) {
-                  if (payment_mode === "CREDIT" && quot.customer_id) {
-                    db.query("UPDATE customers SET balance = balance + ? WHERE customer_id=?", [grand_total, quot.customer_id]);
-                  }
-                  // Delete quotation items and quotation after conversion
-                  db.query("DELETE FROM quotation_items WHERE quot_id=?", [quot_id], () => {
-                    db.query("DELETE FROM quotations WHERE quot_id=?", [quot_id], () => {
-                      res.json({ success: true, bill_id, total: grand_total });
-                    });
-                  });
-                }
-              }
-            );
-          });
-        }
-      );
-    });
-  });
-});
+  const undo = { billId: null, batches: [] };
+  try {
+    const { payment_mode, items, bill_date } = req.body;
+    if (!Array.isArray(items) || !items.length) return res.status(400).json({ error: "No items" });
+    const finalDate = bill_date || localDate();
+    const [qrows] = await pdb.query("SELECT * FROM quotations WHERE quot_id=?", [quot_id]);
+    if (!qrows.length) return res.status(404).json({ error: "Not found" });
+    if (qrows[0].status === "CONVERTED") return res.status(400).json({ error: "Already converted" });
+    const quot = qrows[0];
 
+    // check every row first
+    const rows = [];
+    for (let n = 0; n < items.length; n++) {
+      const it = items[n], label = "Row " + (n + 1);
+      const qty = parseInt(it.quantity), rate = parseFloat(it.rate);
+      if (!(qty > 0)) return res.status(400).json({ error: label + ": quantity must be 1 or more" });
+      let total = parseFloat(it.total_amount);
+      if (!(total >= 0)) total = rate * qty;
+      rows.push({ label, qty, rate, total, batch_id: parseInt(it.batch_id) || null, product_id: it.product_id || null });
+    }
+    const ids = [...new Set(rows.map(r => r.batch_id).filter(Boolean))];
+    const bMap = new Map();
+    if (ids.length) {
+      const [bs] = await pdb.query("SELECT * FROM product_batches WHERE batch_id IN (?)", [ids]);
+      bs.forEach(b => bMap.set(b.batch_id, b));
+    }
+    for (const r of rows) {
+      if (r.batch_id && !bMap.has(r.batch_id)) return res.status(400).json({ error: r.label + ": that stock batch no longer exists, please edit the quotation and select the product again" });
+    }
+    const grand_total = Math.round(rows.reduce((s, r) => s + r.total, 0) * 100) / 100;
+    const [fyRows] = await pdb.query("SELECT * FROM financial_years WHERE is_active=1 LIMIT 1");
+    const fy_id = fyRows.length ? fyRows[0].fy_id : null;
+
+    const [br] = await pdb.query("INSERT INTO bills (bill_date, payment_mode, customer_id, fy_id, grand_total, cancelled) VALUES (?,?,?,?,?,0)",
+      [finalDate, payment_mode, quot.customer_id || null, fy_id, grand_total]);
+    const bill_id = br.insertId; undo.billId = bill_id;
+    const shortages = [];
+    for (const r of rows) {
+      let shortQty = 0, profit = 0;
+      const b = r.batch_id ? bMap.get(r.batch_id) : null;
+      if (b) {
+        const [cur] = await pdb.query("SELECT remaining_quantity FROM product_batches WHERE batch_id=?", [r.batch_id]);
+        const take = Math.min(Math.max(0, cur.length ? cur[0].remaining_quantity : 0), r.qty);
+        const [u] = await pdb.query("UPDATE product_batches SET remaining_quantity = remaining_quantity - ? WHERE batch_id=? AND remaining_quantity >= ?", [take, r.batch_id, take]);
+        const took = u.affectedRows ? take : 0;
+        if (took > 0) undo.batches.push([r.batch_id, took]);
+        shortQty = r.qty - took;
+        if (shortQty > 0) shortages.push("batch " + r.batch_id + " (" + shortQty + " short)");
+        profit = Math.round((r.rate - parseFloat(b.purchase_price)) * r.qty * 100) / 100;   // was always 0 before
+      }
+      await pdb.query(
+        "INSERT INTO bill_items (bill_id, batch_id, product_id, quantity, selling_price, total_amount, profit, hsn_code, gst_percent, cgst, sgst, short_qty) VALUES (?,?,?,?,?,?,?,'',0,0,0,?)",
+        [bill_id, r.batch_id, r.product_id || (b ? b.product_id : null) || null, r.qty, r.rate, r.total, profit, shortQty]);
+    }
+    if (payment_mode === "CREDIT" && quot.customer_id) {
+      await pdb.query("UPDATE customers SET balance = balance + ? WHERE customer_id=?", [grand_total, quot.customer_id]);
+    }
+    // delete quotation items and quotation after conversion
+    await pdb.query("DELETE FROM quotation_items WHERE quot_id=?", [quot_id]);
+    await pdb.query("DELETE FROM quotations WHERE quot_id=?", [quot_id]);
+    res.json({ success: true, bill_id, total: grand_total, short: shortages });
+  } catch (err) {
+    try {
+      for (const [bid, q] of undo.batches) await pdb.query("UPDATE product_batches SET remaining_quantity = remaining_quantity + ? WHERE batch_id=?", [q, bid]);
+      if (undo.billId) { await pdb.query("DELETE FROM bill_items WHERE bill_id=?", [undo.billId]); await pdb.query("DELETE FROM bills WHERE bill_id=?", [undo.billId]); }
+    } catch (e) { /* nothing more we can do */ }
+    if (!res.headersSent) res.status(500).json({ error: "Could not convert the quotation: " + err.message });
+  }
+});
 // ================= ALTER BILL (flexible) =================
 async function alterBillHandler(req, res) {
   const pdb = db.promise();
@@ -1196,8 +1250,9 @@ async function alterBillHandler(req, res) {
     // net units to take from (or give back to) each batch
     const delta = new Map();
     const addDelta = (id, n) => { if (id) delta.set(id, (delta.get(id) || 0) + n); };
-    for (const id of delIds) { const o = oldMap.get(id); addDelta(o.batch_id, -o.quantity); }
-    for (const r of rows) { if (r.old) addDelta(r.old.batch_id, -r.old.quantity); addDelta(r.batch_id, r.qty); }
+    const tookQty = (o) => Math.max(0, o.quantity - (o.short_qty || 0));      // units this line really took from stock
+    for (const id of delIds) { const o = oldMap.get(id); addDelta(o.batch_id, -tookQty(o)); }
+    for (const r of rows) { if (r.old) addDelta(r.old.batch_id, -tookQty(r.old)); addDelta(r.batch_id, r.qty); }
     for (const [bid, dlt] of delta) {
       const b = batchMap.get(bid);
       if (!b || dlt <= 0) continue;
@@ -1224,7 +1279,7 @@ async function alterBillHandler(req, res) {
           [bill_id, r.batch_id, r.product_id, r.qty, r.rate, r.total, profit, hsn]);
       } else {
         await pdb.query(
-          "UPDATE bill_items SET batch_id=?, product_id=?, quantity=?, selling_price=?, total_amount=?, profit=?, hsn_code=? WHERE item_id=?",
+          "UPDATE bill_items SET batch_id=?, product_id=?, quantity=?, selling_price=?, total_amount=?, profit=?, hsn_code=?, short_qty=0 WHERE item_id=?",
           [r.batch_id, r.product_id, r.qty, r.rate, r.total, profit, hsn, r.old.item_id]);
       }
     }
@@ -2161,6 +2216,7 @@ async function cancelReturnBill(bill, res) {
 // ── One-time, additive upgrade for Retail / Wholesale / Return bills (safe to run repeatedly) ──
 const SCHEMA_UPGRADES = [
   { table: "bills",      column: "bill_type",       ddl: "ALTER TABLE bills ADD COLUMN bill_type VARCHAR(10) NOT NULL DEFAULT 'RETAIL'" },
+  { table: "bill_items", column: "short_qty",       ddl: "ALTER TABLE bill_items ADD COLUMN short_qty INT NOT NULL DEFAULT 0" },
   { table: "bill_items", column: "restocked",       ddl: "ALTER TABLE bill_items ADD COLUMN restocked TINYINT NOT NULL DEFAULT 1" },
   { table: "products",   column: "wholesale_price", ddl: "ALTER TABLE products ADD COLUMN wholesale_price DECIMAL(10,2) NULL" }
 ];
