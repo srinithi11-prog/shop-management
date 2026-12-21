@@ -152,6 +152,8 @@ window.addEventListener("DOMContentLoaded",()=>{
   fetch(API+"/customers").then(r=>r.json()).then(d=>{allCustomers=d;}).catch(()=>{});
   fetch(API+"/products").then(r=>r.json()).then(d=>{allProducts=d;}).catch(()=>{});
   loadOutstanding();
+  const openId=new URLSearchParams(location.search).get("bill");      // opened from the Reports page
+  if(openId&&/^\d+$/.test(openId))viewBill(openId);
   document.addEventListener("mousedown",e=>{
     const nd=document.getElementById("nameDrop");
     if(nd&&!nd.contains(e.target)&&e.target!==document.getElementById("nameSearch"))nd.style.display="none";

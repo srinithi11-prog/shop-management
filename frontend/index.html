@@ -116,6 +116,17 @@
     </div>
   </div>
 
+  <!-- Backup -->
+  <div class="section">
+    <h3>💾 Backup</h3>
+    <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+      <button id="backupBtn" onclick="backupNow()" style="background:#28a745;color:white;border:none;padding:10px 22px;border-radius:6px;font-size:14px;cursor:pointer;">💾 Backup Now</button>
+      <span id="backupMsg" style="font-size:13px;color:#555;">Checking…</span>
+    </div>
+    <p style="font-size:11px;color:#999;margin-top:8px;">Saves all bills, customers, stock, purchases and expenses. A backup is also taken automatically every day at 7:00 PM (the shop computer must be on).</p>
+    <ul id="backupList" style="margin-top:8px;"></ul>
+  </div>
+
   <div class="kb-hint">
     <kbd>0-9</kbd> Quick navigate &nbsp;|&nbsp;
     <kbd>ESC</kbd> Dashboard &nbsp;|&nbsp;
@@ -126,11 +137,35 @@
 </div>
 
 <script>
-const API = "http://localhost:3000";
+const API = (["localhost","127.0.0.1",""].includes(location.hostname)) ? "http://localhost:3000" : "http://" + location.hostname + ":3000";   // works from other computers on the shop network
 if(!sessionStorage.getItem("loggedIn")) window.location.href = "login.html";
 
 document.getElementById("userLabel").innerText = "👤 " + (sessionStorage.getItem("username")||"");
 function logout(){ sessionStorage.clear(); window.location.href = "login.html"; }
+
+// ── Backup ──
+function fmtSize(b){return b>1048576?(b/1048576).toFixed(1)+" MB":Math.max(1,Math.round(b/1024))+" KB";}
+function loadBackups(){
+  fetch(API+"/backup-list").then(r=>r.json()).then(d=>{
+    const f=d.files||[],msg=document.getElementById("backupMsg"),ul=document.getElementById("backupList");
+    if(!f.length){msg.innerHTML="<b style='color:#dc3545'>No backup yet.</b> Press Backup Now.";ul.innerHTML="";return;}
+    const hrs=(Date.now()-f[0].time)/3600000;
+    msg.innerHTML="Last backup: <b style='color:"+(hrs>30?"#dc3545":"#28a745")+"'>"+new Date(f[0].time).toLocaleString("en-GB")+"</b>"+(hrs>30?" — older than a day, please back up now":"");
+    ul.innerHTML=f.slice(0,5).map(x=>"<li>"+new Date(x.time).toLocaleString("en-GB")+" — "+fmtSize(x.size)+(x.auto?" <span style='color:#999'>(automatic)</span>":"")+"</li>").join("")+"<li style='color:#999;font-size:11px;'>Saved in: "+d.folder+" (on the shop computer)</li>";
+  }).catch(()=>{document.getElementById("backupMsg").innerText="Could not check backups";});
+}
+function backupNow(){
+  const btn=document.getElementById("backupBtn"),msg=document.getElementById("backupMsg");
+  btn.disabled=true;btn.innerText="⏳ Backing up…";
+  fetch(API+"/backup-now",{method:"POST"}).then(r=>r.json()).then(d=>{
+    btn.disabled=false;btn.innerText="💾 Backup Now";
+    if(d.error){msg.innerHTML="<b style='color:#dc3545'>"+d.error+"</b>";return;}
+    alert("✅ Backup saved\n\nFile: "+d.file+"\nFolder: "+d.folder+"\nSize: "+fmtSize(d.size)+" ("+d.tables+" tables, "+d.rows+" records)");
+    loadBackups();
+  }).catch(()=>{btn.disabled=false;btn.innerText="💾 Backup Now";msg.innerHTML="<b style='color:#dc3545'>Backup failed — is the server running?</b>";});
+}
+loadBackups();
+
 
 // Financial year
 fetch(API+"/active-year").then(r=>r.json()).then(fy=>{

@@ -59,8 +59,11 @@
   <div class="card">
     <h3 style="margin-bottom:12px;">📅 Sales by Date</h3>
     <div class="row">
-      <div class="f"><label>Select Date</label><input type="date" id="salesDate"></div>
+      <div class="f"><label>From Date</label><input type="date" id="salesDate"></div>
+      <div class="f"><label>To Date</label><input type="date" id="salesDateTo"></div>
       <div class="f"><label>&nbsp;</label><button onclick="loadSalesByDate()">View</button></div>
+      <div class="f"><label>&nbsp;</label><button class="grey" onclick="setSalesRange('today')" style="background:#6c757d;">Today</button></div>
+      <div class="f"><label>&nbsp;</label><button class="grey" onclick="setSalesRange('month')" style="background:#6c757d;">This Month</button></div>
     </div>
     <div id="salesByDateResult"></div>
   </div>
@@ -173,12 +176,19 @@
 </div>
 
 <script>
-const API = "http://localhost:3000";
+const API = (["localhost","127.0.0.1",""].includes(location.hostname)) ? "http://localhost:3000" : "http://" + location.hostname + ":3000";   // works from other computers on the shop network
 if(!sessionStorage.getItem("loggedIn")) window.location.href = "login.html";
 
 const now = new Date();
 const todayStr = now.getFullYear()+"-"+String(now.getMonth()+1).padStart(2,"0")+"-"+String(now.getDate()).padStart(2,"0");   // local date, not UTC
 document.getElementById("salesDate").value = todayStr;
+document.getElementById("salesDateTo").value = todayStr;
+function setSalesRange(kind){
+  const n=new Date(), t=n.getFullYear()+"-"+String(n.getMonth()+1).padStart(2,"0")+"-"+String(n.getDate()).padStart(2,"0");
+  document.getElementById("salesDate").value = kind==="month" ? n.getFullYear()+"-"+String(n.getMonth()+1).padStart(2,"0")+"-01" : t;
+  document.getElementById("salesDateTo").value = t;
+  loadSalesByDate();
+}
 document.getElementById("monthlyYear").value = now.getFullYear();
 document.getElementById("yearlyYear").value = now.getFullYear();
 document.getElementById("fyStart").value = now.getFullYear()+"-04-01";
@@ -196,10 +206,16 @@ let monthlyData = [];
 let monthlyChart = null;
 
 // ── SALES BY DATE ──────────────────────────────────────
+function openBill(id){ window.open("retrieve-bill.html?bill="+id,"_blank"); }
+
 function loadSalesByDate(){
   const date = document.getElementById("salesDate").value;
-  if(!date){alert("Select a date");return;}
-  fetch(API+"/sales-by-date?date="+date).then(r=>r.json()).then(d=>{
+  let dateTo = document.getElementById("salesDateTo").value || date;
+  if(!date){alert("Select the From date");return;}
+  if(dateTo<date){alert("To date is before From date — showing just the From date");dateTo=date;document.getElementById("salesDateTo").value=date;}
+  const isRange = dateTo!==date;
+  const fmtD = v=>{const x=new Date(v);return isNaN(x)?"-":x.toLocaleDateString("en-GB");};
+  fetch(API+"/sales-by-date?from_date="+date+"&to_date="+dateTo).then(r=>r.json()).then(d=>{
     const div = document.getElementById("salesByDateResult");
     const purchases = d.purchases||[];
     const purTotal  = parseFloat(d.purchase_total||0);
@@ -208,17 +224,17 @@ function loadSalesByDate(){
       <div class="scard" style="flex:none;padding:8px 16px;background:#f0f4f8;"><h4>Remaining (Sales − Purchases)</h4><h2 style="color:${remAmt>=0?"#28a745":"#dc3545"};">₹${remAmt.toFixed(2)}</h2></div>`;
     const purCard = profitUnlocked ? purCardAll : "";
     const purTableAll = purchases.length ? `
-      <h4 style="margin:14px 0 6px;color:#fd7e14;">📥 Purchases on this date</h4>
+      <h4 style="margin:14px 0 6px;color:#fd7e14;">📥 Purchases ${isRange?"in this period":"on this date"}</h4>
       <div style="overflow-x:auto;"><table>
-        <thead><tr><th>PB No</th><th>Supplier</th><th>Payment</th><th>Amount ₹</th></tr></thead>
-        <tbody>${purchases.map(p=>`<tr><td style="font-weight:bold;">PB-${p.pb_id}</td><td style="text-align:left;">${p.supplier_name}</td><td>${p.payment_mode||"-"}</td><td style="font-weight:bold;">₹${parseFloat(p.total_amount||0).toFixed(2)}</td></tr>`).join("")}</tbody>
-        <tfoot><tr style="background:#f0f4f8;font-weight:bold;"><td colspan="3">Total Purchases</td><td>₹${purTotal.toFixed(2)}</td></tr></tfoot>
+        <thead><tr>${isRange?"<th>Date</th>":""}<th>PB No</th><th>Supplier</th><th>Payment</th><th>Amount ₹</th></tr></thead>
+        <tbody>${purchases.map(p=>`<tr>${isRange?"<td>"+fmtD(p.bill_date)+"</td>":""}<td style="font-weight:bold;">PB-${p.pb_id}</td><td style="text-align:left;">${p.supplier_name}</td><td>${p.payment_mode||"-"}</td><td style="font-weight:bold;">₹${parseFloat(p.total_amount||0).toFixed(2)}</td></tr>`).join("")}</tbody>
+        <tfoot><tr style="background:#f0f4f8;font-weight:bold;"><td colspan="${isRange?4:3}">Total Purchases</td><td>₹${purTotal.toFixed(2)}</td></tr></tfoot>
       </table></div>` : "";
     const purTable = profitUnlocked ? purTableAll : "";
     if(!d.bills||!d.bills.length){
       div.innerHTML = (purchases.length && profitUnlocked)
-        ? `<p style='color:#888;margin-top:8px;'>No sales on this date</p><div style="display:flex;gap:10px;margin:10px 0;">${purCard}</div>${purTable}`
-        : "<p style='color:#888;margin-top:8px;'>No sales or purchases on this date</p>";
+        ? `<p style='color:#888;margin-top:8px;'>No sales ${isRange?"in this period":"on this date"}</p><div style="display:flex;gap:10px;margin:10px 0;">${purCard}</div>${purTable}`
+        : "<p style='color:#888;margin-top:8px;'>No sales or purchases "+(isRange?"in this period":"on this date")+"</p>";
       return;
     }
 
@@ -237,8 +253,9 @@ function loadSalesByDate(){
         ? `<td style="color:${profitColor};font-weight:bold;font-size:14px;">₹${profit.toFixed(2)}</td>
            <td style="color:${profitColor};font-size:12px;">${pct}%</td>`
         : "";
-      return `<tr>
-        <td style="font-weight:bold;">${b.bill_type==="RETURN"?"R-":"Q-"}${b.bill_id}${b.bill_type==="RETURN"?' <span style="background:#dc3545;color:#fff;font-size:10px;padding:1px 6px;border-radius:8px;">RETURN</span>':(b.bill_type==="WHOLESALE"?' <span style="background:#6f42c1;color:#fff;font-size:10px;padding:1px 6px;border-radius:8px;">WHOLESALE</span>':"")}</td>
+      return `<tr onclick="openBill(${b.bill_id})" title="Click to open this bill" style="cursor:pointer;">
+        ${isRange?`<td>${fmtD(b.bill_date)}</td>`:""}
+        <td style="font-weight:bold;"><a href="retrieve-bill.html?bill=${b.bill_id}" target="_blank" onclick="event.stopPropagation()" style="color:#007bff;text-decoration:underline;">${b.bill_type==="RETURN"?"R-":"Q-"}${b.bill_id}</a>${b.bill_type==="RETURN"?' <span style="background:#dc3545;color:#fff;font-size:10px;padding:1px 6px;border-radius:8px;">RETURN</span>':(b.bill_type==="WHOLESALE"?' <span style="background:#6f42c1;color:#fff;font-size:10px;padding:1px 6px;border-radius:8px;">WHOLESALE</span>':"")}</td>
         <td style="text-align:left;">${b.customer_name}</td>
         <td>${b.payment_mode||"-"}</td>
         <td style="font-weight:bold;">₹${sale.toFixed(2)}</td>
@@ -291,6 +308,7 @@ function loadSalesByDate(){
       <div style="overflow-x:auto;">
         <table>
           <thead><tr>
+            ${isRange?"<th>Date</th>":""}
             <th>Q No</th>
             <th>Customer</th>
             <th>Payment</th>
@@ -300,7 +318,7 @@ function loadSalesByDate(){
           <tbody>${rows}</tbody>
           <tfoot>
             <tr style="background:#f0f4f8;font-weight:bold;">
-              <td colspan="3">Total</td>
+              <td colspan="${isRange?4:3}">Total</td>
               <td>₹${totalSales.toFixed(2)}</td>
               ${profitFooter}
             </tr>
@@ -511,7 +529,7 @@ function setActiveFY(id){
 function askProfitPassword(){
   const pwd=prompt("Enter profit password:");
   if(pwd===null)return;
-  if(pwd==="3363"){revealProfit();}
+  if(pwd==="1234"){revealProfit();}
   else{alert("❌ Incorrect password");}
 }
 

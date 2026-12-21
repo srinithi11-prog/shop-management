@@ -819,8 +819,12 @@ app.delete("/expense/:id", (req, res) => {
 
 // ================= REPORTS =================
 app.get("/sales-by-date", async (req, res) => {
-  const { date } = req.query;
-  if (!date) return res.json({ total: 0, bills: [], purchases: [], purchase_total: 0 });
+  // one day (?date=) or a range (?from_date=&to_date=)
+  const from = req.query.from_date || req.query.date;
+  let to = req.query.to_date || from;
+  if (!from) return res.json({ total: 0, bills: [], purchases: [], purchase_total: 0 });
+  const date = from;
+  if (to < from) to = from;
   try {
     const pdb = db.promise();
     const [r] = await pdb.query(`
@@ -831,16 +835,16 @@ app.get("/sales-by-date", async (req, res) => {
       FROM bills b
       LEFT JOIN customers c ON b.customer_id=c.customer_id
       LEFT JOIN bill_items bi ON b.bill_id=bi.bill_id
-      WHERE DATE(b.bill_date)=? AND b.cancelled=0
+      WHERE DATE(b.bill_date) BETWEEN ? AND ? AND b.cancelled=0
       GROUP BY b.bill_id
-      ORDER BY b.bill_date DESC
-    `, [date]);
+      ORDER BY b.bill_date DESC, b.bill_id DESC
+    `, [from, to]);
     const [pur] = await pdb.query(`
-      SELECT pb.pb_id, pb.payment_mode, pb.total_amount, pb.paid_amount, pb.balance,
+      SELECT pb.pb_id, pb.bill_date, pb.payment_mode, pb.total_amount, pb.paid_amount, pb.balance,
              COALESCE(s.name,'-') as supplier_name
       FROM purchase_bills pb LEFT JOIN suppliers s ON s.supplier_id=pb.supplier_id
-      WHERE DATE(pb.bill_date)=? ORDER BY pb.pb_id DESC
-    `, [date]);
+      WHERE DATE(pb.bill_date) BETWEEN ? AND ? ORDER BY pb.bill_date DESC, pb.pb_id DESC
+    `, [from, to]);
     const total = r.reduce((s, b) => s + parseFloat(b.grand_total), 0);            // net sales = bills - returns
     const totalProfit = r.reduce((s, b) => s + parseFloat(b.bill_profit), 0);
     const purchase_total = pur.reduce((s, p) => s + parseFloat(p.total_amount || 0), 0);
@@ -2240,4 +2244,86 @@ async function ensureSchema() {
     console.error("\n!!! " + SCHEMA_ERROR + "\n");
   }
 }
+// ── BACKUP (built into the app: the Backup button on the Dashboard, and automatically every day at 7:00 PM) ──
+// Writes a normal .sql file that MySQL can restore.  No extra programs or .bat files are needed.
+const fs = require("fs");
+const BACKUP_DIR = process.env.BACKUP_DIR || (process.platform === "win32" ? "C:\\ShopBackups" : path.join(__dirname, "backups"));
+const BACKUP_KEEP_DAYS = 30;
+const BACKUP_AUTO_HOUR = process.env.BACKUP_AUTO_HOUR !== undefined ? Number(process.env.BACKUP_AUTO_HOUR) : 19;            // 7 PM
+let backupRunning = false;
+
+async function makeBackup(kind) {
+  if (backupRunning) throw new Error("A backup is already running, please wait a moment");
+  backupRunning = true;
+  const pdb = db.promise();
+  const d = new Date(), p2 = (n) => String(n).padStart(2, "0");
+  const stamp = d.getFullYear() + "-" + p2(d.getMonth() + 1) + "-" + p2(d.getDate()) + "_" + p2(d.getHours()) + "-" + p2(d.getMinutes());
+  const name = "shop_" + stamp + (kind === "auto" ? "_auto" : "") + ".sql";
+  const file = path.join(BACKUP_DIR, name), tmp = file + ".part";
+  try {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    const [tabs] = await pdb.query("SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'");
+    const tableNames = tabs.map(t => Object.values(t)[0]);
+    const fd = fs.openSync(tmp, "w");
+    const w = (txt) => fs.writeSync(fd, txt);
+    w("-- SUN CERAMIC backup\n-- Created: " + d.toString() + "\n-- To restore: mysql -u shopuser -p shop_management < this_file.sql\n\n");
+    w("/*!40101 SET NAMES utf8mb4 */;\nSET FOREIGN_KEY_CHECKS=0;\nSET SQL_MODE='NO_AUTO_VALUE_ON_ZERO';\n\n");
+    let totalRows = 0;
+    for (const t of tableNames) {
+      const [[cr]] = await pdb.query("SHOW CREATE TABLE ??", [t]);
+      w("-- Table: " + t + "\nDROP TABLE IF EXISTS `" + t + "`;\n" + cr["Create Table"] + ";\n");
+      const [rows] = await pdb.query("SELECT * FROM ??", [t]);
+      for (let i = 0; i < rows.length; i += 200) {
+        const part = rows.slice(i, i + 200);
+        const cols = Object.keys(part[0]).map(c => "`" + c + "`").join(",");
+        w("INSERT INTO `" + t + "` (" + cols + ") VALUES\n" +
+          part.map(r => "(" + Object.values(r).map(v => db.escape(v)).join(",") + ")").join(",\n") + ";\n");
+      }
+      totalRows += rows.length;
+      w("\n");
+    }
+    w("SET FOREIGN_KEY_CHECKS=1;\n-- Dump completed on " + new Date().toISOString() + "\n");
+    fs.closeSync(fd);
+    fs.renameSync(tmp, file);                       // only a finished file gets the real name
+    const size = fs.statSync(file).size;
+    // remove backups older than KEEP_DAYS (always keep the 5 newest)
+    const all = fs.readdirSync(BACKUP_DIR).filter(f => /^shop_.*\.sql$/.test(f)).sort().reverse();
+    const cutoff = Date.now() - BACKUP_KEEP_DAYS * 86400000;
+    all.slice(5).forEach(f => { try { if (fs.statSync(path.join(BACKUP_DIR, f)).mtimeMs < cutoff) fs.unlinkSync(path.join(BACKUP_DIR, f)); } catch (e) {} });
+    try { fs.appendFileSync(path.join(BACKUP_DIR, "backup_log.txt"), new Date().toLocaleString() + "  OK  " + name + "  (" + (kind || "manual") + ", " + tableNames.length + " tables, " + totalRows + " rows)\n"); } catch (e) {}
+    return { file: name, folder: BACKUP_DIR, size, tables: tableNames.length, rows: totalRows };
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch (x) {}
+    try { fs.appendFileSync(path.join(BACKUP_DIR, "backup_log.txt"), new Date().toLocaleString() + "  FAILED  " + e.message + "\n"); } catch (x) {}
+    throw e;
+  } finally { backupRunning = false; }
+}
+
+app.post("/backup-now", async (req, res) => {
+  try { res.json({ success: true, ...(await makeBackup("manual")) }); }
+  catch (e) { res.status(500).json({ error: "Backup failed: " + e.message }); }
+});
+
+app.get("/backup-list", (req, res) => {
+  try {
+    if (!fs.existsSync(BACKUP_DIR)) return res.json({ folder: BACKUP_DIR, files: [] });
+    const files = fs.readdirSync(BACKUP_DIR).filter(f => /^shop_.*\.sql$/.test(f)).map(f => {
+      const st = fs.statSync(path.join(BACKUP_DIR, f));
+      return { name: f, size: st.size, time: st.mtimeMs, auto: /_auto\.sql$/.test(f) };
+    }).sort((a, b) => b.time - a.time).slice(0, 10);
+    res.json({ folder: BACKUP_DIR, files });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// automatic daily backup at 7 PM (checked every minute; runs once a day, also if the computer was off at 7 and starts later in the evening)
+setInterval(() => {
+  const n = new Date();
+  if (n.getHours() < BACKUP_AUTO_HOUR || SCHEMA_ERROR) return;
+  const today = localDate();
+  try {
+    const done = fs.existsSync(BACKUP_DIR) && fs.readdirSync(BACKUP_DIR).some(f => f.startsWith("shop_" + today + "_") && f.endsWith("_auto.sql"));
+    if (!done && !backupRunning) makeBackup("auto").then(r => console.log("Auto backup saved: " + r.file)).catch(e => console.error("Auto backup failed:", e.message));
+  } catch (e) { console.error("Auto backup check failed:", e.message); }
+}, 60 * 1000);
+
 ensureSchema().then(() => app.listen(3000, () => console.log("Running on port 3000")));
