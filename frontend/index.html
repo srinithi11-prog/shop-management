@@ -95,6 +95,28 @@
     </div>
   </div>
 
+  <!-- Staff attendance -->
+  <div class="section" id="attSection">
+    <h3>🗓 Staff Attendance</h3>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+      <input id="newEmp" placeholder="Employee name" style="padding:7px;border:1px solid #ccc;border-radius:5px;width:180px;" onkeydown="if(event.key==='Enter')addEmployee()">
+      <button onclick="addEmployee()" style="background:#007bff;color:white;border:none;padding:7px 14px;border-radius:5px;cursor:pointer;">➕ Add employee</button>
+      <span id="empChips" style="display:flex;gap:6px;flex-wrap:wrap;"></span>
+    </div>
+    <div id="attToday" style="margin:10px 0;"></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin:12px 0 8px;">
+      <div><div style="font-size:11px;color:#888;">From</div><input type="date" id="attFrom" style="padding:6px;border:1px solid #ccc;border-radius:5px;"></div>
+      <div><div style="font-size:11px;color:#888;">To</div><input type="date" id="attTo" style="padding:6px;border:1px solid #ccc;border-radius:5px;"></div>
+      <div><div style="font-size:11px;color:#888;">Employee</div><select id="attEmp" onchange="loadSheet()" style="padding:7px;border:1px solid #ccc;border-radius:5px;min-width:150px;"><option value="">All employees</option></select></div>
+      <button onclick="loadSheet()" style="background:#28a745;color:white;border:none;padding:7px 14px;border-radius:5px;cursor:pointer;">View</button>
+      <button onclick="attRange('month')" style="background:#6c757d;color:white;border:none;padding:7px 12px;border-radius:5px;cursor:pointer;">This month</button>
+      <button onclick="attRange('last')" style="background:#6c757d;color:white;border:none;padding:7px 12px;border-radius:5px;cursor:pointer;">Last month</button>
+    </div>
+    <p style="font-size:11px;color:#888;margin-bottom:6px;">Click a day to change it: blank → <b style="color:#28a745;">F</b> full day → <b style="color:#fd7e14;">½</b> half day → <b style="color:#dc3545;">A</b> absent → blank. "Days" = full days + half of the half days.</p>
+    <div id="attSheet" style="overflow-x:auto;"></div>
+    <div id="attDayList" style="margin-top:12px;"></div>
+  </div>
+
   <!-- Sales Graph -->
   <div class="section">
     <h3>📊 Sales — Last 30 Days</h3>
@@ -123,7 +145,7 @@
       <button id="backupBtn" onclick="backupNow()" style="background:#28a745;color:white;border:none;padding:10px 22px;border-radius:6px;font-size:14px;cursor:pointer;">💾 Backup Now</button>
       <span id="backupMsg" style="font-size:13px;color:#555;">Checking…</span>
     </div>
-    <p style="font-size:11px;color:#999;margin-top:8px;">Saves all bills, customers, stock, purchases and expenses. A backup is also taken automatically every day at 7:00 PM (the shop computer must be on).</p>
+    <p style="font-size:11px;color:#999;margin-top:8px;">Saves all bills, customers, stock, purchases and expenses. Backups are only taken when you press the button.</p>
     <ul id="backupList" style="margin-top:8px;"></ul>
   </div>
 
@@ -142,6 +164,112 @@ if(!sessionStorage.getItem("loggedIn")) window.location.href = "login.html";
 
 document.getElementById("userLabel").innerText = "👤 " + (sessionStorage.getItem("username")||"");
 function logout(){ sessionStorage.clear(); window.location.href = "login.html"; }
+
+// ── Staff attendance ──
+const ymd=d=>d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");
+const AE=t=>String(t==null?"":t).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/"/g,"&quot;");
+const ATT={FULL:{t:"F",c:"#28a745",n:"Full"},HALF:{t:"½",c:"#fd7e14",n:"Half"},ABSENT:{t:"A",c:"#dc3545",n:"Absent"}};
+const NEXT={"":"FULL",FULL:"HALF",HALF:"ABSENT",ABSENT:""};
+const DOW=["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
+let attData=null;
+function attAPI(path,opt){return fetch(API+path,opt).then(r=>r.json());}
+function attPost(body){return attAPI("/attendance",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});}
+function attRange(kind){
+  const n=new Date();let a,b;
+  if(kind==="last"){a=new Date(n.getFullYear(),n.getMonth()-1,1);b=new Date(n.getFullYear(),n.getMonth(),0);}
+  else{a=new Date(n.getFullYear(),n.getMonth(),1);b=n;}
+  document.getElementById("attFrom").value=ymd(a);document.getElementById("attTo").value=ymd(b);loadSheet();
+}
+function loadEmployees(){
+  attAPI("/employees").then(list=>{
+    if(!Array.isArray(list))return;
+    const sel=document.getElementById("attEmp"),cur=sel.value;
+    sel.innerHTML='<option value="">All employees</option>'+list.map(e=>`<option value="${e.emp_id}">${AE(e.name)}</option>`).join("");
+    sel.value=cur;
+    document.getElementById("empChips").innerHTML=list.map(e=>`<span style="background:#eef3f8;border-radius:12px;padding:3px 10px;font-size:12px;">${AE(e.name)} <a href="#" title="Rename" onclick="renameEmployee(${e.emp_id},this.dataset.n);return false;" data-n="${AE(e.name)}" style="text-decoration:none;">✎</a> <a href="#" title="Remove" onclick="removeEmployee(${e.emp_id},this.dataset.n);return false;" data-n="${AE(e.name)}" style="color:#dc3545;text-decoration:none;">✕</a></span>`).join("");
+    loadToday();
+  });
+}
+function addEmployee(){
+  const inp=document.getElementById("newEmp"),name=inp.value.trim();
+  if(!name){alert("Enter the employee name");return;}
+  attAPI("/employees",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name})}).then(d=>{
+    if(d.error){alert(d.error);return;}
+    inp.value="";loadEmployees();loadSheet();
+  });
+}
+function renameEmployee(id,old){
+  const n=prompt("New name for "+old,old);if(n===null||!n.trim()||n.trim()===old)return;
+  attAPI("/employees/"+id,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:n.trim()})}).then(d=>{if(d.error){alert(d.error);return;}loadEmployees();loadSheet();});
+}
+function removeEmployee(id,name){
+  if(!confirm("Remove "+name+" from the attendance list?\n\nTheir past attendance is kept; they just stop appearing for new days."))return;
+  attAPI("/employees/"+id,{method:"DELETE"}).then(()=>{loadEmployees();loadSheet();});
+}
+// today's quick buttons
+function loadToday(){
+  const t=ymd(new Date());
+  attAPI("/attendance?from="+t+"&to="+t).then(d=>{
+    const box=document.getElementById("attToday");
+    if(!d.employees){box.innerHTML="";return;}
+    const emps=d.employees.filter(e=>!e.left);
+    if(!emps.length){box.innerHTML="<span style='color:#999;font-size:13px;'>Add your employees above to start marking attendance.</span>";return;}
+    box.innerHTML="<div style='font-size:13px;font-weight:bold;margin-bottom:6px;'>Today — "+new Date().toLocaleDateString("en-GB")+"</div><div style='display:flex;gap:10px;flex-wrap:wrap;'>"+
+      emps.map(e=>{const s=e.days[t]||"";return `<div style="border:1px solid #e3e8ee;border-radius:8px;padding:8px 10px;min-width:210px;"><div style="font-size:13px;margin-bottom:5px;">${AE(e.name)}</div>`+
+        ["FULL","HALF","ABSENT"].map(k=>`<button onclick="markToday(${e.emp_id},'${k}','${s}')" style="margin-right:4px;padding:4px 9px;border-radius:5px;cursor:pointer;font-size:12px;border:1px solid ${ATT[k].c};background:${s===k?ATT[k].c:"white"};color:${s===k?"white":ATT[k].c};">${ATT[k].n}</button>`).join("")+`</div>`;}).join("")+"</div>";
+  });
+}
+function markToday(emp,status,current){
+  attPost({emp_id:emp,date:ymd(new Date()),status:current===status?"":status}).then(d=>{if(d.error){alert(d.error);return;}loadToday();loadSheet();});
+}
+// the sheet from a date to a date
+function loadSheet(){
+  const from=document.getElementById("attFrom").value,to=document.getElementById("attTo").value,emp=document.getElementById("attEmp").value;
+  const box=document.getElementById("attSheet"),list=document.getElementById("attDayList");
+  if(!from||!to){return;}
+  if(to<from){box.innerHTML="<span style='color:#dc3545'>To date is before From date</span>";list.innerHTML="";return;}
+  const days=Math.round((new Date(to+"T00:00:00")-new Date(from+"T00:00:00"))/86400000)+1;
+  if(days>93){box.innerHTML="<span style='color:#dc3545'>Please choose 3 months or less</span>";list.innerHTML="";return;}
+  attAPI("/attendance?from="+from+"&to="+to+(emp?"&emp_id="+emp:"")).then(d=>{
+    if(d.error){box.innerHTML="<span style='color:#dc3545'>"+AE(d.error)+"</span>";return;}
+    attData=d;renderSheet();
+  });
+}
+function renderSheet(){
+  const d=attData,box=document.getElementById("attSheet"),list=document.getElementById("attDayList");
+  const keepScroll=box.scrollLeft;
+  if(!d.employees.length){box.innerHTML="<span style='color:#999;font-size:13px;'>No employees yet.</span>";list.innerHTML="";return;}
+  const dates=[];for(let x=new Date(d.from+"T00:00:00");ymd(x)<=d.to;x.setDate(x.getDate()+1))dates.push(ymd(x));
+  const today=ymd(new Date());
+  const th="padding:4px 6px;border:1px solid #ddd;background:#f0f4f8;font-size:11px;text-align:center;";
+  const cell=(e,dt)=>{const s=e.days[dt]||"",fut=dt>today,sun=new Date(dt+"T00:00:00").getDay()===0;
+    return `<td onclick="${fut?"":`cycleDay(${e.emp_id},'${dt}')`}" title="${fut?"Future date":"Click to change"}" style="padding:0;border:1px solid #ddd;text-align:center;width:30px;min-width:30px;height:30px;font-weight:bold;font-size:12px;cursor:${fut?"default":"pointer"};background:${s?ATT[s].c:(sun?"#f1f1f1":"white")};color:${s?"white":"#bbb"};${dt===today?"outline:2px solid #007bff;outline-offset:-2px;":""}${fut?"opacity:.45;":""}">${s?ATT[s].t:(sun?"·":"")}</td>`;};
+  box.innerHTML=`<table style="border-collapse:collapse;font-size:12px;"><thead><tr><th style="${th}text-align:left;min-width:110px;position:sticky;left:0;z-index:1;">Employee</th>`+
+    dates.map(dt=>{const o=new Date(dt+"T00:00:00");return `<th style="${th}${o.getDay()===0?"background:#e4e4e4;":""}">${o.getDate()}<div style="font-weight:normal;color:#888;">${DOW[o.getDay()][0]}</div></th>`;}).join("")+
+    `<th style="${th}color:#28a745;">Full</th><th style="${th}color:#fd7e14;">Half</th><th style="${th}color:#dc3545;">Absent</th><th style="${th}">Days</th></tr></thead><tbody>`+
+    d.employees.map(e=>`<tr><td style="padding:4px 8px;border:1px solid #ddd;font-weight:bold;background:white;position:sticky;left:0;white-space:nowrap;">${AE(e.name)}${e.left?" <span style='color:#999;font-weight:normal;font-size:10px;'>(removed)</span>":""}</td>`+
+      dates.map(dt=>cell(e,dt)).join("")+
+      `<td style="border:1px solid #ddd;text-align:center;font-weight:bold;">${e.full}</td><td style="border:1px solid #ddd;text-align:center;font-weight:bold;">${e.half}</td><td style="border:1px solid #ddd;text-align:center;font-weight:bold;">${e.absent}</td><td style="border:1px solid #ddd;text-align:center;font-weight:bold;color:#007bff;">${e.present_days}</td></tr>`).join("")+`</tbody></table>`;
+  box.scrollLeft=keepScroll;
+  // one employee chosen: also a day-by-day list
+  if(d.employees.length===1&&document.getElementById("attEmp").value){
+    const e=d.employees[0];
+    list.innerHTML=`<h4 style="font-size:13px;margin-bottom:6px;">${AE(e.name)} — day by day</h4><table style="border-collapse:collapse;font-size:12px;"><thead><tr><th style="${th}">Date</th><th style="${th}">Day</th><th style="${th}">Attendance</th></tr></thead><tbody>`+
+      dates.map(dt=>{const o=new Date(dt+"T00:00:00"),s=e.days[dt]||"",fut=dt>today;return `<tr><td style="padding:4px 10px;border:1px solid #ddd;">${o.toLocaleDateString("en-GB")}</td><td style="padding:4px 10px;border:1px solid #ddd;">${DOW[o.getDay()]}</td><td onclick="${fut?"":`cycleDay(${e.emp_id},'${dt}')`}" style="padding:4px 14px;border:1px solid #ddd;text-align:center;font-weight:bold;cursor:${fut?"default":"pointer"};color:${s?ATT[s].c:"#bbb"};">${s?ATT[s].n:(fut?"":"—")}</td></tr>`;}).join("")+`</tbody></table>`;
+  } else list.innerHTML="";
+}
+function cycleDay(emp,dt){
+  const e=attData.employees.find(x=>x.emp_id===emp);if(!e)return;
+  const next=NEXT[e.days[dt]||""];
+  attPost({emp_id:emp,date:dt,status:next}).then(r=>{
+    if(r.error){alert(r.error);return;}
+    if(next)e.days[dt]=next;else delete e.days[dt];
+    const v=Object.values(e.days);e.full=v.filter(x=>x==="FULL").length;e.half=v.filter(x=>x==="HALF").length;e.absent=v.filter(x=>x==="ABSENT").length;e.present_days=e.full+e.half*0.5;
+    renderSheet();loadToday();
+  });
+}
+attRange("month");loadEmployees();
+
 
 // ── Backup ──
 function fmtSize(b){return b>1048576?(b/1048576).toFixed(1)+" MB":Math.max(1,Math.round(b/1024))+" KB";}
