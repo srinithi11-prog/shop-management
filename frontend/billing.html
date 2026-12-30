@@ -461,8 +461,39 @@ function delRow(id){const el=document.getElementById("billrow_"+id);if(el)el.rem
 function calcGT(){let t=0;for(let i=1;i<=rowCount;i++){const el=document.getElementById("amt_"+i);if(el)t+=parseFloat(el.value)||0;}document.getElementById("grandTotal").innerText="Grand Total: ₹"+t.toFixed(2);}
 function getBillDate(){if(document.getElementById("dateOption").value==="custom"){const d=document.getElementById("customDate").value;if(!d){alert("Select a date");return null;}return d;}return localDate();}
 let submitting=false;
+// Guard against double-clicks; the real work is in submitBillInner
 async function submitBill(){
   if(submitting)return;
+  submitting=true;
+  const sBtn=document.getElementById("submitBtn");if(sBtn)sBtn.disabled=true;
+  try{ await submitBillInner(); }
+  catch(e){ alert("Error: "+e.message); }
+  finally{ submitting=false; if(sBtn)sBtn.disabled=false; }
+}
+// Re-read the CURRENT stock of every batch on the bill (the dropdowns were filled when the product was picked,
+// so another computer, or an earlier bill, may have changed the stock since)
+async function refreshStocks(){
+  const pids=new Set();
+  for(let i=1;i<=rowCount;i++){
+    if(!document.getElementById("billrow_"+i))continue;
+    const pEl=document.getElementById("ppid_"+i);if(pEl&&pEl.value)pids.add(pEl.value);
+  }
+  const fresh={},ok={};
+  await Promise.all([...pids].map(pid=>fetch(API+"/batches/"+pid).then(r=>r.json()).then(list=>{
+    if(!Array.isArray(list))return;ok[pid]=true;list.forEach(b=>{fresh[b.batch_id]=b.remaining_quantity;});
+  }).catch(()=>{})));
+  for(let i=1;i<=rowCount;i++){
+    if(!document.getElementById("billrow_"+i))continue;
+    const pEl=document.getElementById("ppid_"+i),bEl=document.getElementById("batch_"+i);
+    if(!pEl||!bEl||!ok[pEl.value])continue;
+    [...bEl.options].forEach(o=>{
+      if(!o.value)return;
+      const st=fresh[o.value]!==undefined?fresh[o.value]:0;
+      o.dataset.stock=st;o.text=o.text.replace(/Stk:\s*-?\d+/,"Stk:"+st);
+    });
+  }
+}
+async function submitBillInner(){
   let allowOver=false;
   const payment_mode=document.getElementById("paymentType").value;
   const bill_date=getBillDate();if(!bill_date)return;
@@ -485,17 +516,19 @@ async function submitBill(){
   }
   if(!items.length){alert("Add at least one item with product and price selected");return;}
   if(billType!=="RETURN"){
+    await refreshStocks();
     // Warn when a bill asks for more than the batch has (rows of the same batch are added together)
-    const need={},stock={},label={};
+    const need={},stock={},label={},other={};
     for(let i=1;i<=rowCount;i++){
       const bEl=document.getElementById("batch_"+i);
       if(!document.getElementById("billrow_"+i)||!bEl||!bEl.value)continue;
       const qEl=document.getElementById("qty_"+i);const opt=bEl.options[bEl.selectedIndex];
       if(!opt||opt.dataset.stock===undefined)continue;
       const k=bEl.value;need[k]=(need[k]||0)+(parseInt(qEl.value)||0);stock[k]=parseInt(opt.dataset.stock)||0;
+      other[k]=[...bEl.options].filter(o=>o.value&&o.value!==k).reduce((t,o)=>t+(parseInt(o.dataset.stock)||0),0);   // same product, other prices
       const nm=document.getElementById("pname_"+i);label[k]=(nm&&nm.value)||"Item "+i;
     }
-    const short=Object.keys(need).filter(k=>need[k]>stock[k]).map(k=>"• "+label[k]+": billing "+need[k]+", only "+stock[k]+" in stock");
+    const short=Object.keys(need).filter(k=>need[k]>stock[k]).map(k=>"• "+label[k]+": billing "+need[k]+", only "+stock[k]+" in stock"+(other[k]>0?" at this price (the other prices of this product have "+other[k]+" more)":""));
     if(short.length){
       if(!confirm("Not enough stock:\n"+short.join("\n")+"\n\nSave the bill anyway?"))return;
       allowOver=true;     // the shopkeeper confirmed it
@@ -513,16 +546,14 @@ async function submitBill(){
     body.walkin_name=wname;body.walkin_phone=document.getElementById("walkinPhone").value.trim();
     body.save_as_regular=document.getElementById("saveRegular").checked||(payment_mode==="CREDIT");
   }
-  submitting=true;const sBtn=document.getElementById("submitBtn");if(sBtn)sBtn.disabled=true;   // stops a double-click saving the bill twice
-  fetch(API+(billType==="RETURN"?"/create-return":"/create-bill-multi"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})
+  return fetch(API+(billType==="RETURN"?"/create-return":"/create-bill-multi"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})
   .then(r=>r.json()).then(d=>{
     if(d.error){alert("Error: "+d.error);return;}
     if(!customer_id&&body.save_as_regular&&d.customer_id){
       fetch(API+"/mark-regular/"+d.customer_id,{method:"POST"}).catch(()=>{});
     }
     loadRegular();loadBillStats();showInvoice(d.bill_id);
-  }).catch(err=>alert("Error: "+err.message))
-  .finally(()=>{submitting=false;if(sBtn)sBtn.disabled=false;});
+  }).catch(err=>alert("Error: "+err.message));
 }
 function showInvoice(bill_id){
   fetch(API+"/bill/"+bill_id).then(r=>r.json()).then(b=>{

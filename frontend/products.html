@@ -103,6 +103,15 @@
     <div id="stockCheckBody">…</div>
   </div>
 
+  <!-- Stock history of one product -->
+  <div class="card" id="ledgerCard" style="display:none;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+      <h3 id="ledgerTitle">📜 Stock History</h3>
+      <button onclick="document.getElementById('ledgerCard').style.display='none'" style="padding:5px 12px;font-size:12px;background:#888;">✖ Close</button>
+    </div>
+    <div id="ledgerBody">…</div>
+  </div>
+
   <!-- Product List -->
   <div class="card">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px;">
@@ -294,6 +303,25 @@ window.addEventListener("DOMContentLoaded",()=>{
 });
 
 
+
+// ── STOCK HISTORY (one product) ───────────────────────
+function openLedger(pid){
+  const card=document.getElementById("ledgerCard"),box=document.getElementById("ledgerBody");
+  card.style.display="block";box.innerHTML="Loading…";card.scrollIntoView({behavior:"smooth"});
+  fetch(API+"/stock-ledger/"+pid).then(r=>r.json()).then(d=>{
+    if(d.error){box.innerHTML="<span style='color:#dc3545'>"+d.error+"</span>";return;}
+    const e=t=>String(t==null?"":t).replace(/&/g,"&amp;").replace(/</g,"&lt;");
+    document.getElementById("ledgerTitle").innerHTML="📜 Stock History — "+e(d.product.name);
+    const ok=d.diff===0;
+    const fmt=v=>v?new Date(v+"T00:00:00").toLocaleDateString("en-GB"):"-";
+    box.innerHTML=`<p style="margin:6px 0 10px;font-size:13px;">Stock shown now: <b>${d.actual}</b> &nbsp;|&nbsp; Stock the bills say it should be: <b>${d.expected}</b> &nbsp;
+      ${ok?"<span style='color:#28a745;font-weight:bold;'>✅ matches</span>":"<span style='color:#dc3545;font-weight:bold;'>⚠ differs by "+(d.diff>0?"+":"")+d.diff+" — use Stock Check to fix</span>"}</p>
+      <div style="overflow-x:auto;"><table><thead><tr><th>Date</th><th>What happened</th><th>Qty</th><th>Stock change</th><th>Running stock</th></tr></thead><tbody>`+
+      d.events.map(x=>`<tr style="${x.cancelled?"color:#aaa;text-decoration:line-through;":""}"><td>${fmt(x.date)}</td><td style="text-align:left;">${x.kind==="BOUGHT"?"📥 ":x.kind==="RETURN"?"↩️ ":"🧾 "}${e(x.text)}</td><td>${x.kind==="BOUGHT"?x.change:x.qty}</td><td style="font-weight:bold;color:${x.change<0?"#dc3545":x.change>0?"#28a745":"#888"};">${x.change>0?"+":""}${x.change}</td><td style="font-weight:bold;">${x.balance}</td></tr>`).join("")+
+      `</tbody></table></div>`;
+  }).catch(()=>{box.innerHTML="<span style='color:#dc3545'>Could not load the history.</span>";});
+}
+
 // ── STOCK CHECK ───────────────────────────────────────
 function openStockCheck(){
   const card=document.getElementById("stockCheckCard"),box=document.getElementById("stockCheckBody");
@@ -371,6 +399,7 @@ function renderPage(){
       <td style="white-space:nowrap;">
         <button onclick="openModal(${globalIdx})" style="padding:5px 10px;font-size:12px;">👁 View</button>
         <button class="warn" onclick="openModalEdit(${globalIdx})" style="padding:5px 10px;font-size:12px;margin-left:4px;">✏️ Edit</button>
+        <button onclick="openLedger(${p.product_id})" style="padding:5px 10px;font-size:12px;margin-left:4px;background:#6f42c1;" title="Every purchase and bill that changed this product's stock">📜 History</button>
         <button class="danger" onclick="quickDelete(${p.product_id})" style="padding:5px 10px;font-size:12px;margin-left:4px;">🗑</button>
       </td>`;
     tbody.appendChild(tr);
@@ -477,11 +506,16 @@ function saveEditProduct(){
   });
 }
 
+let showSoldOut=false;      // sold-out batches (0 left) are hidden unless you ask to see them
+function toggleSoldOut(product_id){showSoldOut=!showSoldOut;loadModalBatches(product_id);}
 function loadModalBatches(product_id){
-  fetch(API+"/all-batches/"+product_id).then(r=>r.json()).then(data=>{
-    const total=data.reduce((s,b)=>s+b.remaining_quantity,0);
+  fetch(API+"/all-batches/"+product_id).then(r=>r.json()).then(all=>{
+    const total=all.reduce((s,b)=>s+b.remaining_quantity,0);
+    const soldOut=all.filter(b=>b.remaining_quantity<=0).length;
+    const data=showSoldOut?all:all.filter(b=>b.remaining_quantity>0);
     document.getElementById("batchInfo").innerHTML=`
       <h4 style="margin-bottom:8px;color:#555;">Stock Batches — Total: <b style="color:#28a745;">${total} units</b></h4>
+      ${soldOut?`<div style="font-size:12px;margin-bottom:6px;"><a href="#" onclick="toggleSoldOut(${product_id});return false;" style="color:#007bff;">${showSoldOut?"Hide":"Show"} ${soldOut} sold-out batch${soldOut>1?"es":""}</a></div>`:""}
       ${data.length?`<table style="width:100%;border-collapse:collapse;font-size:12px;">
         <tr style="background:#f0f4f8;"><th style="padding:6px;border:1px solid #ddd;">Purchase ₹</th><th style="border:1px solid #ddd;">Selling ₹</th><th style="border:1px solid #ddd;">Stock</th><th style="border:1px solid #ddd;">Min</th><th style="border:1px solid #ddd;">Date</th><th style="border:1px solid #ddd;">Del</th></tr>
         ${data.map(b=>`<tr>
@@ -489,10 +523,10 @@ function loadModalBatches(product_id){
           <td style="border:1px solid #ddd;text-align:center;font-weight:bold;color:#007bff;">₹${parseFloat(b.mrp).toFixed(2)}</td>
           <td style="border:1px solid #ddd;text-align:center;font-weight:bold;color:${b.remaining_quantity===0?"#dc3545":"#28a745"};">${b.remaining_quantity}</td>
           <td style="border:1px solid #ddd;text-align:center;">${b.min_stock}</td>
-          <td style="border:1px solid #ddd;text-align:center;">${b.purchase_date||"-"}</td>
+          <td style="border:1px solid #ddd;text-align:center;">${b.purchase_date?new Date(b.purchase_date).toLocaleDateString("en-GB"):"-"}</td>
           <td style="border:1px solid #ddd;text-align:center;"><button class="danger" onclick="deleteBatch(${b.batch_id},${product_id})" style="padding:2px 6px;font-size:11px;">✕</button></td>
         </tr>`).join("")}
-      </table>`:"<p style='color:#888;font-size:13px;'>No batches yet</p>"}`;
+      </table>`:"<p style='color:#888;font-size:13px;'>"+(soldOut?"No stock left — all batches are sold out":"No batches yet")+"</p>"}`;
   });
 }
 

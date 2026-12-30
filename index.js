@@ -151,6 +151,35 @@ app.delete("/product/:id", (req, res) => {
   );
 });
 
+// ── STOCK HISTORY for one product: every purchase (in) and every bill / return (out or back in), with a running total ──
+app.get("/stock-ledger/:product_id", async (req, res) => {
+  try {
+    const pdb = db.promise(), pid = req.params.product_id;
+    const [[prod]] = await pdb.query("SELECT product_id, name, brand, product_code FROM products WHERE product_id=?", [pid]);
+    if (!prod) return res.status(404).json({ error: "Product not found" });
+    const [batches] = await pdb.query("SELECT batch_id, mrp, purchase_price, quantity, remaining_quantity, DATE_FORMAT(purchase_date,'%Y-%m-%d') AS d FROM product_batches WHERE product_id=? ORDER BY batch_id", [pid]);
+    const [lines] = await pdb.query(`
+      SELECT bi.item_id, bi.batch_id, bi.quantity, COALESCE(bi.short_qty,0) AS short_qty, bi.restocked, bi.selling_price,
+             b.bill_id, b.bill_type, b.cancelled, DATE_FORMAT(b.bill_date,'%Y-%m-%d') AS d, COALESCE(c.name,'Walk-in') AS customer
+      FROM bill_items bi JOIN bills b ON b.bill_id=bi.bill_id
+      LEFT JOIN customers c ON c.customer_id=b.customer_id
+      WHERE bi.product_id=? ORDER BY b.bill_date, b.bill_id, bi.item_id`, [pid]);
+    const ev = [];
+    batches.forEach(x => ev.push({ date: x.d || "", order: 0, kind: "BOUGHT", text: "Stock added (₹" + parseFloat(x.mrp).toFixed(2) + " batch)", change: x.quantity, batch_id: x.batch_id }));
+    lines.forEach(l => {
+      const ret = l.bill_type === "RETURN";
+      let change = 0;
+      if (!l.cancelled) change = l.quantity > 0 ? -(l.quantity - l.short_qty) : (l.restocked ? -l.quantity : 0);
+      ev.push({ date: l.d || "", order: 1, kind: ret ? "RETURN" : "SOLD", text: (ret ? "Return R-" : "Bill Q-") + l.bill_id + " — " + l.customer + (l.cancelled ? " (CANCELLED)" : "") + (ret && !l.restocked ? " (not put back in stock)" : "") + (l.short_qty ? " (" + l.short_qty + " were short)" : ""),
+                id: l.bill_id, qty: Math.abs(l.quantity), change, cancelled: !!l.cancelled, batch_id: l.batch_id });
+    });
+    ev.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.order - b.order));
+    let run = 0; ev.forEach(e => { run += e.change; e.balance = run; });
+    const actual = batches.reduce((t, b) => t + b.remaining_quantity, 0);
+    res.json({ product: prod, batches, events: ev, expected: Math.max(0, run), actual, diff: actual - Math.max(0, run) });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 // ── STOCK CHECK (read-only): compares each batch's stock with what its purchases and bills say it should be ──
 // expected = units bought - units taken by bills that are not cancelled (+ units back from restocked returns)
 const STOCK_CHECK_SQL = `
@@ -2226,6 +2255,14 @@ const SCHEMA_UPGRADES = [
 ];
 async function ensureSchema() {
   const pdb = db.promise();
+  try {                                    // staff attendance tables (separate try: if this fails, billing still works)
+    await pdb.query(`CREATE TABLE IF NOT EXISTS employees (
+      emp_id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100) NOT NULL, active TINYINT NOT NULL DEFAULT 1,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`);
+    await pdb.query(`CREATE TABLE IF NOT EXISTS attendance (
+      att_id INT AUTO_INCREMENT PRIMARY KEY, emp_id INT NOT NULL, att_date DATE NOT NULL,
+      status VARCHAR(10) NOT NULL, UNIQUE KEY uq_emp_day (emp_id, att_date))`);
+  } catch (e) { console.error("Could not create the attendance tables:", e.message); }
   try {
     for (const u of SCHEMA_UPGRADES) {
       const [r] = await pdb.query(
@@ -2244,12 +2281,74 @@ async function ensureSchema() {
     console.error("\n!!! " + SCHEMA_ERROR + "\n");
   }
 }
-// ── BACKUP (built into the app: the Backup button on the Dashboard, and automatically every day at 7:00 PM) ──
+// ── ATTENDANCE ──
+const ATT_STATUS = ["FULL", "HALF", "ABSENT"];
+const isDay = (d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d || ""));
+
+app.get("/employees", async (req, res) => {
+  try { const [r] = await db.promise().query("SELECT emp_id, name FROM employees WHERE active=1 ORDER BY name"); res.json(r); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post("/employees", async (req, res) => {
+  try {
+    const name = String(req.body.name || "").trim().replace(/\s+/g, " ");
+    if (!name) return res.status(400).json({ error: "Enter the employee name" });
+    const pdb = db.promise();
+    const [ex] = await pdb.query("SELECT emp_id, active FROM employees WHERE LOWER(name)=LOWER(?) LIMIT 1", [name]);
+    if (ex.length && ex[0].active) return res.status(400).json({ error: name + " is already in the list" });
+    if (ex.length) { await pdb.query("UPDATE employees SET active=1 WHERE emp_id=?", [ex[0].emp_id]); return res.json({ emp_id: ex[0].emp_id, name }); }   // re-adding someone removed earlier brings their old attendance back
+    const [ins] = await pdb.query("INSERT INTO employees (name) VALUES (?)", [name]);
+    res.json({ emp_id: ins.insertId, name });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.put("/employees/:id", async (req, res) => {
+  try {
+    const name = String(req.body.name || "").trim().replace(/\s+/g, " ");
+    if (!name) return res.status(400).json({ error: "Enter the employee name" });
+    await db.promise().query("UPDATE employees SET name=? WHERE emp_id=?", [name, req.params.id]);
+    res.json({ success: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// removing only hides the person (their past attendance is kept)
+app.delete("/employees/:id", async (req, res) => {
+  try { await db.promise().query("UPDATE employees SET active=0 WHERE emp_id=?", [req.params.id]); res.json({ success: true }); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+// mark one day: status FULL | HALF | ABSENT, or "" to clear it
+app.post("/attendance", async (req, res) => {
+  try {
+    const { emp_id, date } = req.body, status = String(req.body.status || "").toUpperCase();
+    if (!emp_id || !isDay(date)) return res.status(400).json({ error: "Employee and date are required" });
+    const pdb = db.promise();
+    if (!status) { await pdb.query("DELETE FROM attendance WHERE emp_id=? AND att_date=?", [emp_id, date]); return res.json({ success: true, status: "" }); }
+    if (!ATT_STATUS.includes(status)) return res.status(400).json({ error: "Status must be FULL, HALF or ABSENT" });
+    await pdb.query("INSERT INTO attendance (emp_id, att_date, status) VALUES (?,?,?) ON DUPLICATE KEY UPDATE status=VALUES(status)", [emp_id, date, status]);
+    res.json({ success: true, status });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// the sheet: ?from=YYYY-MM-DD&to=YYYY-MM-DD[&emp_id=]
+app.get("/attendance", async (req, res) => {
+  try {
+    const { from, to, emp_id } = req.query;
+    if (!isDay(from) || !isDay(to) || to < from) return res.status(400).json({ error: "Choose a valid From and To date" });
+    const pdb = db.promise();
+    const [recs] = await pdb.query("SELECT emp_id, DATE_FORMAT(att_date,'%Y-%m-%d') AS d, status FROM attendance WHERE att_date BETWEEN ? AND ?", [from, to]);
+    const [emps] = await pdb.query("SELECT emp_id, name, active FROM employees ORDER BY name");
+    const withRecs = new Set(recs.map(x => x.emp_id));
+    const list = emps.filter(e => (e.active || withRecs.has(e.emp_id)) && (!emp_id || String(e.emp_id) === String(emp_id)));
+    const out = list.map(e => {
+      const days = {}; let full = 0, half = 0, absent = 0;
+      recs.filter(x => x.emp_id === e.emp_id).forEach(x => { days[x.d] = x.status; if (x.status === "FULL") full++; else if (x.status === "HALF") half++; else absent++; });
+      return { emp_id: e.emp_id, name: e.name, left: !e.active, days, full, half, absent, present_days: full + half * 0.5 };
+    });
+    res.json({ from, to, employees: out });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ── BACKUP (built into the app: the Backup button on the Dashboard) ──
 // Writes a normal .sql file that MySQL can restore.  No extra programs or .bat files are needed.
 const fs = require("fs");
 const BACKUP_DIR = process.env.BACKUP_DIR || (process.platform === "win32" ? "C:\\ShopBackups" : path.join(__dirname, "backups"));
-const BACKUP_KEEP_DAYS = 30;
-const BACKUP_AUTO_HOUR = process.env.BACKUP_AUTO_HOUR !== undefined ? Number(process.env.BACKUP_AUTO_HOUR) : 19;            // 7 PM
 let backupRunning = false;
 
 async function makeBackup(kind) {
@@ -2286,10 +2385,7 @@ async function makeBackup(kind) {
     fs.closeSync(fd);
     fs.renameSync(tmp, file);                       // only a finished file gets the real name
     const size = fs.statSync(file).size;
-    // remove backups older than KEEP_DAYS (always keep the 5 newest)
-    const all = fs.readdirSync(BACKUP_DIR).filter(f => /^shop_.*\.sql$/.test(f)).sort().reverse();
-    const cutoff = Date.now() - BACKUP_KEEP_DAYS * 86400000;
-    all.slice(5).forEach(f => { try { if (fs.statSync(path.join(BACKUP_DIR, f)).mtimeMs < cutoff) fs.unlinkSync(path.join(BACKUP_DIR, f)); } catch (e) {} });
+    // backups are never deleted by the app
     try { fs.appendFileSync(path.join(BACKUP_DIR, "backup_log.txt"), new Date().toLocaleString() + "  OK  " + name + "  (" + (kind || "manual") + ", " + tableNames.length + " tables, " + totalRows + " rows)\n"); } catch (e) {}
     return { file: name, folder: BACKUP_DIR, size, tables: tableNames.length, rows: totalRows };
   } catch (e) {
@@ -2314,16 +2410,5 @@ app.get("/backup-list", (req, res) => {
     res.json({ folder: BACKUP_DIR, files });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
-
-// automatic daily backup at 7 PM (checked every minute; runs once a day, also if the computer was off at 7 and starts later in the evening)
-setInterval(() => {
-  const n = new Date();
-  if (n.getHours() < BACKUP_AUTO_HOUR || SCHEMA_ERROR) return;
-  const today = localDate();
-  try {
-    const done = fs.existsSync(BACKUP_DIR) && fs.readdirSync(BACKUP_DIR).some(f => f.startsWith("shop_" + today + "_") && f.endsWith("_auto.sql"));
-    if (!done && !backupRunning) makeBackup("auto").then(r => console.log("Auto backup saved: " + r.file)).catch(e => console.error("Auto backup failed:", e.message));
-  } catch (e) { console.error("Auto backup check failed:", e.message); }
-}, 60 * 1000);
 
 ensureSchema().then(() => app.listen(3000, () => console.log("Running on port 3000")));
